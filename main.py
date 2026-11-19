@@ -3,13 +3,17 @@ import logging
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
+from functools import partial
 from itertools import accumulate
 from pathlib import Path
-
+import torch
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader
 from tokenizer import Tokenizer
 
 logger = logging.getLogger(__name__)
 CONTEXT_SIZE = 384
+BATCH_SIZE = 2
 PERIOD_ABBREVIATIONS = frozenset({
     "d", "dr", "g", "kt", "m", "min", "mln", "mlrd", "nr", "pan", "pvz",
     "proc", "prof", "sek", "t", "tūkst", "val", "y",
@@ -170,6 +174,14 @@ def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int
     return blocks
 
 
+def collate_blocks(blocks, pad_id):
+    sequences = [torch.tensor(block["input_ids"], dtype=torch.long) for block in blocks]
+    return {
+        "input_ids": pad_sequence(sequences, batch_first=True, padding_value=pad_id),
+        "targets": [block["targets"] for block in blocks],
+    }
+
+
 if __name__ == "__main__":
     data_dir = Path(__file__).resolve().parent / "Data"
     documents = load_dataset(data_dir)
@@ -199,17 +211,22 @@ if __name__ == "__main__":
     }
 
     tokenizer = Tokenizer()
-    tokenizer.train(train["Text"], 300)
+    tokenizer.train(train["Text"], 300, False)
 
     train_example = encode_text_and_annotations(tokenizer, train)
     validation_example = encode_text_and_annotations(tokenizer, validation)
     train_blocks = build_blocks(tokenizer, train["Text"], train_example, CONTEXT_SIZE)
     validation_blocks = build_blocks(tokenizer, validation["Text"], validation_example, CONTEXT_SIZE)
-    tokenizer.print_training_data()
 
-    for name, example, blocks in (
-        ("Train", train_example, train_blocks),
-        ("Validation", validation_example, validation_blocks),
+    pad_id = max(tokenizer.vocab) + 1
+    collate_batch = partial(collate_blocks, pad_id=pad_id)
+    train_batches = DataLoader(train_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
+    validation_batches = DataLoader(validation_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
+    # tokenizer.print_training_data()
+
+    for name, example, blocks, batches in (
+        ("Train", train_example, train_blocks, train_batches),
+        ("Validation", validation_example, validation_blocks, validation_batches),
     ):
         block_count = len(blocks)
         print(
@@ -217,6 +234,8 @@ if __name__ == "__main__":
             f"{len(example['targets'])} span targets, "
             f"{block_count} {'block' if block_count == 1 else 'blocks'}"
         )
+        batch_shapes = [tuple(batch["input_ids"].shape) for batch in batches]
+        print(f"{name} batch shapes {batch_shapes}")
 
-    for block in train_blocks:
-        print("---> " + tokenizer.decode(block["input_ids"]))
+    # for block in train_blocks:
+    #     print("---> " + tokenizer.decode(block["input_ids"]))
