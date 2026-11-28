@@ -145,8 +145,13 @@ def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int
                 end, boundary, max_tokens, crossing_targets,
             )
 
+        first_boundary = bisect_left(character_cuts, start)
+        past_last_boundary = bisect_right(character_cuts, end)
         blocks.append({
             "input_ids": input_ids[start:end],
+            "character_boundaries": [
+                token_offset - start for token_offset in character_cuts[first_boundary:past_last_boundary]
+            ],
             "targets": [
                 (left - start, right - start, role)
                 for left, right, role in targets
@@ -178,6 +183,7 @@ def collate_blocks(blocks, pad_id):
     sequences = [torch.tensor(block["input_ids"], dtype=torch.long) for block in blocks]
     return {
         "input_ids": pad_sequence(sequences, batch_first=True, padding_value=pad_id),
+        "character_boundaries": [block["character_boundaries"] for block in blocks],
         "targets": [block["targets"] for block in blocks],
     }
 
