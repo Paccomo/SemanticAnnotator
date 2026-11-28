@@ -24,7 +24,7 @@ from training import run_epoch, save_checkpoint, span_metrics
 logger = logging.getLogger(__name__)
 
 # Hyperparameters and run defaults
-TOKENIZER_VOCAB_SIZE = 300
+TOKENIZER_VOCAB_SIZE = 512
 TOKENIZER_MIN_OCCURRENCE = 4
 CONTEXT_SIZE = 384
 OVERLAP_TOKENS = 32
