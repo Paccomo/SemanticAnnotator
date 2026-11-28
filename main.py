@@ -28,7 +28,7 @@ TOKENIZER_VOCAB_SIZE = 300
 TOKENIZER_MIN_OCCURRENCE = 4
 CONTEXT_SIZE = 384
 OVERLAP_TOKENS = 32
-REQUIRE_TOKENIZER_PIECE_BOUNDARIES = True  # Validation and export span candidates.
+REQUIRE_TOKENIZER_PIECE_BOUNDARIES = True
 
 N_EMBED = 384
 N_HEAD = 6
@@ -141,6 +141,19 @@ def build_blocks(
             if offset in token_by_char
         }
         candidate_cuts = sorted(candidate_cut_set)
+        if protect_targets:
+            unsupported = next((
+                (left, right, role) for left, right, role in targets
+                if left not in candidate_cut_set or right not in candidate_cut_set
+            ), None)
+            if unsupported is not None:
+                left, right, role = unsupported
+                character_by_token = {token: char for char, token in token_by_char.items()}
+                raise ValueError(
+                    f"Gold {role} span [{character_by_token[left]}, {character_by_token[right]}) starts or ends "
+                    "inside a tokenizer piece. Set REQUIRE_TOKENIZER_PIECE_BOUNDARIES = False "
+                    "to train with all aligned character boundaries."
+                )
 
     safe_cuts = [
         cut for cut, crossing in enumerate(accumulate(changes))
@@ -222,13 +235,13 @@ def prepare_split(tokenizer, documents, *, training):
         document_id, text = document["id"], document["Text"]
         try:
             example = encode_text_and_annotations(tokenizer, document)
+            # Validation uses the same windows as export, independent of gold spans.
+            document_blocks = build_blocks(
+                tokenizer, text, example, CONTEXT_SIZE, OVERLAP_TOKENS, protect_targets=training,
+                require_piece_boundaries=REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
+            )
         except ValueError as error:
             raise ValueError(f"{document_id}: {error}") from error
-        # Validation uses the same cuts as inference, without consulting gold spans.
-        document_blocks = build_blocks(
-            tokenizer, text, example, CONTEXT_SIZE, OVERLAP_TOKENS, protect_targets=training,
-            require_piece_boundaries=not training and REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
-        )
         covered_targets = set()
         for block in document_blocks:
             block["document_id"] = document_id
@@ -349,7 +362,8 @@ def estimate_pos_weight(train_batches, max_pos_weight=None):
 
 
 def export_document_predictions(output_dir, document, device, threshold_override):
-    checkpoint = torch.load(output_dir / "latest.pt", map_location="cpu", weights_only=True)
+    checkpoint_path = output_dir / "latest.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     metadata = checkpoint["metadata"]
     if tuple(metadata["roles"]) != ID_TO_ROLE:
         raise ValueError("Checkpoint role mapping does not match the model role inventory")
@@ -386,6 +400,7 @@ def export_document_predictions(output_dir, document, device, threshold_override
     write_annotation_json(path, text, annotations)
     print(
         f"Exported {len(annotations):,} predictions for {document['id']} from epoch {checkpoint['epoch']} "
+        f"({checkpoint_path.name}) "
         f"at threshold {threshold:g} to {path}"
     )
 
@@ -500,6 +515,8 @@ if __name__ == "__main__":
             checkpoint = torch.load(latest_path, map_location="cpu", weights_only=True)
             if checkpoint["metadata"]["split"] != metadata["split"]:
                 parser.error("Checkpoint split or annotation files have changed. Start a fresh run for this dataset.")
+            if checkpoint.get("train_require_piece_boundaries", False) != REQUIRE_TOKENIZER_PIECE_BOUNDARIES:
+                parser.error("Checkpoint used different training span boundaries. Start a fresh run for this setup.")
             if checkpoint["metadata"] != metadata or not torch.equal(checkpoint["pos_weight"], pos_weight):
                 parser.error("Checkpoint configuration does not match the current training setup")
             if checkpoint.get("optimizer_name", "Adam") != OPTIMIZER.__name__:
@@ -573,6 +590,7 @@ if __name__ == "__main__":
                 "boundary_margin": BOUNDARY_MARGIN,
                 "same_role_overlap_threshold": SAME_ROLE_OVERLAP_THRESHOLD,
                 "require_piece_boundaries": REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
+                "train_require_piece_boundaries": REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
                 "epoch": epoch,
                 "optimizer_steps": total_steps,
                 "best_epoch": best_epoch,

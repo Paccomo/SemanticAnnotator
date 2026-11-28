@@ -49,11 +49,14 @@ def load_dataset(data_dir: Path):
     errors = []
     for suffix in ANNOTATION_SUFFIXES:
         for path in sorted(data_dir.glob(f"*{suffix}")):
-            if path.is_file():
-                try:
-                    documents.append(read_document(path, suffix))
-                except (OSError, ValueError) as error:
-                    errors.append(f"{path}: {error}")
+            stem = path.name[:-len(suffix)].casefold()
+            # Prediction exports use the annotation schema and these reserved filename endings.
+            if not path.is_file() or stem.endswith(".final") or ".final.threshold-" in stem:
+                continue
+            try:
+                documents.append(read_document(path, suffix))
+            except (OSError, ValueError) as error:
+                errors.append(f"{path}: {error}")
     if errors:
         raise ValueError("Invalid annotation files:\n" + "\n".join(errors))
     if not documents:
