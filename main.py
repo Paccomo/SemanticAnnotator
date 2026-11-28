@@ -1,6 +1,4 @@
 import argparse
-import hashlib
-import json
 import logging
 import math
 import platform
@@ -12,10 +10,13 @@ from functools import partial
 from itertools import accumulate, chain, combinations
 from pathlib import Path
 from tempfile import mkdtemp
+
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
-from inference import predict_annotations, write_annotation_json
+
+from dataset import ANNOTATION_SUFFIXES, load_dataset, split_documents, split_manifest
+from inference import SAME_ROLE_OVERLAP_THRESHOLD, predict_annotations, write_annotation_json
 from semantic_annotation_model import ID_TO_ROLE, ROLE_TO_ID, SemanticAnnotationModel
 from tokenizer import Tokenizer
 from training import run_epoch, save_checkpoint, span_metrics
@@ -23,47 +24,34 @@ from training import run_epoch, save_checkpoint, span_metrics
 logger = logging.getLogger(__name__)
 
 # Hyperparameters and run defaults
-TOKENIZER_VOCAB_SIZE = 300
+TOKENIZER_VOCAB_SIZE = 512
 TOKENIZER_MIN_OCCURRENCE = 4
 CONTEXT_SIZE = 384
 OVERLAP_TOKENS = 32
+REQUIRE_TOKENIZER_PIECE_BOUNDARIES = True
 
-N_EMBED = 128
-N_HEAD = 4
+N_EMBED = 384
+N_HEAD = 6
 N_LAYER = 2
 DROPOUT = 0.1
 
 BATCH_SIZE = 2
-EPOCHS = 14
+EPOCHS = 56
 LEARNING_RATE = 3e-4
 OPTIMIZER = torch.optim.Adam
 MAX_POS_WEIGHT = 10000  # Set a number >= 1 to cap the training-derived weights.
-BOUNDARY_LOSS_WEIGHT = 0.25
+BOUNDARY_LOSS_WEIGHT = 0.65
 BOUNDARY_MARGIN = 0.5  # Required gap between gold and incorrect logits for the same role.
 SEED = 42
-DEFAULT_DEVICE = "auto"
-SCORE_THRESHOLD = 0.7
+TRAIN_RATIO = 0.9
+DEFAULT_DEVICE = "cuda"
+SCORE_THRESHOLD = 0.95
+PREDICTION_DOCUMENT_STEM = "1"
 
 PERIOD_ABBREVIATIONS = frozenset({
     "d", "dr", "g", "kt", "m", "min", "mln", "mlrd", "nr", "pan", "pvz",
     "proc", "prof", "sek", "t", "tūkst", "val", "y",
 })
-
-
-def load_dataset(data_dir: Path):
-    documents = []
-
-    for path in sorted(data_dir.glob("*.annotations.json")):
-        with path.open(encoding="utf-8", newline="") as file:
-            record = json.load(file)
-
-        documents.append({
-            "id": path.name.removesuffix(".annotations.json"),
-            "Text": record["Text"],
-            "Annotations": record["Annotations"],
-        })
-
-    return documents
 
 
 def token_offsets_by_character(tokenizer: Tokenizer, text: str, input_ids: list[int]):
@@ -123,7 +111,10 @@ def sentence_end_offsets(text: str):
         yield match.end()
 
 
-def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int, overlap_tokens: int = 32):
+def build_blocks(
+    tokenizer: Tokenizer, text: str, example: dict, max_tokens: int, overlap_tokens: int = 32, *,
+    protect_targets: bool = True, require_piece_boundaries: bool = False,
+):
     if max_tokens < 1 or overlap_tokens < 0:
         raise ValueError("max_tokens must be positive and overlap_tokens must be nonnegative")
 
@@ -133,11 +124,37 @@ def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int
     token_by_char = token_offsets_by_character(tokenizer, text, input_ids)
 
     changes = [0] * (total + 1)
-    for left, right, _ in targets:
-        changes[left + 1] += 1
-        changes[right] -= 1
+    if protect_targets:
+        for left, right, _ in targets:
+            changes[left + 1] += 1
+            changes[right] -= 1
     character_cuts = sorted(token_by_char.values())
     aligned_cuts = set(character_cuts)
+    candidate_cuts = character_cuts
+    candidate_cut_set = aligned_cuts
+    if require_piece_boundaries:
+        # Use the same pieces as BPE encoding and retain absolute token offsets.
+        candidate_cut_set = {
+            token_by_char[offset]
+            for piece in tokenizer.split_regex.finditer(text)
+            for offset in piece.span()
+            if offset in token_by_char
+        }
+        candidate_cuts = sorted(candidate_cut_set)
+        if protect_targets:
+            unsupported = next((
+                (left, right, role) for left, right, role in targets
+                if left not in candidate_cut_set or right not in candidate_cut_set
+            ), None)
+            if unsupported is not None:
+                left, right, role = unsupported
+                character_by_token = {token: char for char, token in token_by_char.items()}
+                raise ValueError(
+                    f"Gold {role} span [{character_by_token[left]}, {character_by_token[right]}) starts or ends "
+                    "inside a tokenizer piece. Set REQUIRE_TOKENIZER_PIECE_BOUNDARIES = False "
+                    "to train with all aligned character boundaries."
+                )
+
     safe_cuts = [
         cut for cut, crossing in enumerate(accumulate(changes))
         if crossing == 0 and cut in aligned_cuts
@@ -175,18 +192,18 @@ def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int
                 end, boundary, max_tokens, crossing_targets,
             )
 
-        first_boundary = bisect_left(character_cuts, start)
-        past_last_boundary = bisect_right(character_cuts, end)
+        first_boundary = bisect_left(candidate_cuts, start)
+        past_last_boundary = bisect_right(candidate_cuts, end)
         blocks.append({
             "start_token": start,
             "input_ids": input_ids[start:end],
             "character_boundaries": [
-                token_offset - start for token_offset in character_cuts[first_boundary:past_last_boundary]
+                token_offset - start for token_offset in candidate_cuts[first_boundary:past_last_boundary]
             ],
             "targets": [
                 (left - start, right - start, role)
                 for left, right, role in targets
-                if start <= left and right <= end
+                if start <= left and right <= end and left in candidate_cut_set and right in candidate_cut_set
             ],
         })
         covered_until = end
@@ -208,6 +225,57 @@ def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int
                 start = min(end, word_cuts[bisect_left(word_cuts, earliest_start)])
 
     return blocks
+
+
+def prepare_split(tokenizer, documents, *, training):
+    blocks = []
+    offsets_by_document = {}
+    token_count = 0
+    for document in documents:
+        document_id, text = document["id"], document["Text"]
+        try:
+            example = encode_text_and_annotations(tokenizer, document)
+            # Validation uses the same windows as export, independent of gold spans.
+            document_blocks = build_blocks(
+                tokenizer, text, example, CONTEXT_SIZE, OVERLAP_TOKENS, protect_targets=training,
+                require_piece_boundaries=REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
+            )
+        except ValueError as error:
+            raise ValueError(f"{document_id}: {error}") from error
+        covered_targets = set()
+        for block in document_blocks:
+            block["document_id"] = document_id
+            offset = block["start_token"]
+            covered_targets.update((offset + start, offset + end, role) for start, end, role in block["targets"])
+        missing = set(example["targets"]) - covered_targets
+        if missing:
+            if training:
+                raise ValueError(
+                    f"{document_id}: {len(missing)} gold spans are outside every full window. "
+                    "Increase context size or overlap."
+                )
+            logger.warning(
+                "%s: %d gold spans have no candidate under the validation window and boundary settings. "
+                "Exact-span metrics count them as misses.",
+                document_id, len(missing),
+            )
+        if not training:
+            offsets_by_document[document_id] = {
+                token: char for char, token in token_offsets_by_character(tokenizer, text, example["input_ids"]).items()
+            }
+        blocks.extend(document_blocks)
+        token_count += len(example["input_ids"])
+
+    name = "Training" if training else "Validation"
+    support = Counter(annotation["Element"] for document in documents for annotation in document["Annotations"])
+    word_count = sum(len(document["Text"].split()) for document in documents)
+    print(
+        f"{name}: {len(documents)} documents, {word_count:,} words, {token_count:,} BPE tokens, "
+        f"{sum(support.values()):,} gold spans, {len(blocks):,} blocks"
+    )
+    print(f"{name} files " + ", ".join(document["id"] for document in documents))
+    print(f"{name} role support " + ", ".join(f"{role}={support[role]}" for role in ID_TO_ROLE))
+    return blocks, offsets_by_document
 
 
 def build_boundary_mistakes(candidate_spans, boundaries_by_row, gold_positions):
@@ -261,6 +329,7 @@ def collate_blocks(blocks, pad_id, include_boundary_mistakes=False):
     batch = {
         "input_ids": pad_sequence(sequences, batch_first=True, padding_value=pad_id),
         "block_starts": [block.get("start_token") for block in blocks],
+        "document_ids": [block.get("document_id") for block in blocks],
         "character_boundaries": [block["character_boundaries"] for block in blocks],
         "candidate_spans": torch.tensor(candidate_spans, dtype=torch.long).reshape(-1, 3),
         "gold_targets": gold_targets,
@@ -292,26 +361,14 @@ def estimate_pos_weight(train_batches, max_pos_weight=None):
     return weights.masked_fill(positive_counts == 0, 1.0)
 
 
-def document_fingerprint(document):
-    return hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def export_training_predictions(output_dir, documents, data_dir, device, threshold_override):
-    checkpoint = torch.load(output_dir / "latest.pt", map_location="cpu", weights_only=True)
+def export_document_predictions(output_dir, document, device, threshold_override):
+    checkpoint_path = output_dir / "latest.pt"
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     metadata = checkpoint["metadata"]
     if tuple(metadata["roles"]) != ID_TO_ROLE:
         raise ValueError("Checkpoint role mapping does not match the model role inventory")
 
-    split = metadata["split"]
-    document = next((record for record in documents if record["id"] == split["document_id"]), None)
-    if document is None or document_fingerprint(document) != split["annotation_sha256"]:
-        raise ValueError(f"The training document {split['document_id']!r} does not match the checkpoint")
-    source_path = data_dir / f"{document['id']}.txt"
-    if source_path.is_file():
-        with source_path.open(encoding="utf-8", newline="") as source:
-            if source.read() != document["Text"]:
-                raise ValueError(f"{source_path} differs from the Text in its annotation JSON")
-    text = document["Text"][:split["validation_start"]]
+    text = document["Text"]
 
     tokenizer = Tokenizer()
     tokenizer.vocab = metadata["tokenizer"]["vocab"]
@@ -321,8 +378,10 @@ def export_training_predictions(output_dir, documents, data_dir, device, thresho
         token: character for character, token in token_offsets_by_character(tokenizer, text, input_ids).items()
     }
     config = metadata["model_config"]
+    require_piece_boundaries = checkpoint.get("require_piece_boundaries", REQUIRE_TOKENIZER_PIECE_BOUNDARIES)
     blocks = build_blocks(
         tokenizer, text, {"input_ids": input_ids, "targets": []}, config["block_size"], metadata["overlap_tokens"],
+        require_piece_boundaries=require_piece_boundaries,
     )
     batches = DataLoader(
         blocks, batch_size=metadata["batch_size"], collate_fn=partial(collate_blocks, pad_id=config["pad_id"]),
@@ -330,19 +389,30 @@ def export_training_predictions(output_dir, documents, data_dir, device, thresho
     model = SemanticAnnotationModel(**config).to(device)
     model.load_state_dict(checkpoint["model"])
     threshold = metadata["decoder_threshold"] if threshold_override is None else threshold_override
-    annotations = predict_annotations(model, batches, token_to_character, device, threshold)
+    overlap_threshold = checkpoint.get("same_role_overlap_threshold", SAME_ROLE_OVERLAP_THRESHOLD)
+    annotations = predict_annotations(
+        model, batches, token_to_character, device, threshold, same_role_overlap_threshold=overlap_threshold,
+    )
 
-    filename = "train.final.predictions.json"
-    if threshold_override is not None:
-        filename = f"train.final.threshold-{threshold_override:g}.predictions.json"
-    path = output_dir / filename
+    stem = document["id"].rsplit(".", 2)[0]
+    threshold_suffix = "" if threshold_override is None else f".threshold-{threshold_override:g}"
+    path = output_dir / f"{stem}.final{threshold_suffix}.annotations.json"
     write_annotation_json(path, text, annotations)
-    print(f"Exported {len(annotations):,} predictions from epoch {checkpoint['epoch']} at threshold {threshold:g} to {path}")
+    print(
+        f"Exported {len(annotations):,} predictions for {document['id']} from epoch {checkpoint['epoch']} "
+        f"({checkpoint_path.name}) "
+        f"at threshold {threshold:g} to {path}"
+    )
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train on the one-document smoke-test split and export final predictions.")
+    parser = argparse.ArgumentParser(description="Train and validate on separate documents and export final predictions.")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default=DEFAULT_DEVICE)
+    parser.add_argument("--data-dir", type=Path, default=Path("Data"), help="Annotation directory (default Data).")
+    parser.add_argument(
+        "--train-ratio", type=float, default=TRAIN_RATIO,
+        help=f"Fraction of documents for training, rounded up (default {TRAIN_RATIO:g}).",
+    )
     parser.add_argument(
         "--epochs", type=int, default=EPOCHS, help=f"Total epochs (default {EPOCHS}), or 0 for a forward-only check.",
     )
@@ -355,6 +425,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.epochs < 0:
         parser.error("--epochs must be nonnegative")
+    if not 0 < args.train_ratio < 1:
+        parser.error("--train-ratio must be between 0 and 1, exclusive")
     learning_rate = args.learning_rate if args.learning_rate is not None else LEARNING_RATE
     if not math.isfinite(learning_rate) or learning_rate <= 0:
         parser.error("The learning rate must be finite and positive")
@@ -374,40 +446,16 @@ if __name__ == "__main__":
     print(f"Using {device_name}")
 
     project_dir = Path(__file__).resolve().parent
-    data_dir = project_dir / "Data"
+    data_dir = (project_dir / args.data_dir).resolve()
     documents = load_dataset(data_dir)
-
-    if len(documents) != 1: # TODO Remove 1 doc limit after enough data is created
-        raise ValueError("This temporary split expects exactly one document")
-
-    document = documents[0]
-    text = document["Text"]
-    annotations = document["Annotations"]
-    cut = text.index("Tinklas aktyviai plečiamas")
-
-    if any(a["Start"] < cut < a["End"] for a in annotations):
-        raise ValueError("The split crosses an annotation")
-
-    train = {
-        "Text": text[:cut],
-        "Annotations": [a for a in annotations if a["End"] <= cut],
-    }
-    validation = {
-        "Text": text[cut:],
-        "Annotations": [
-            {**a, "Start": a["Start"] - cut, "End": a["End"] - cut}
-            for a in annotations
-            if a["Start"] >= cut
-        ],
-    }
+    train, validation = split_documents(documents, args.train_ratio, SEED)
+    if not validation:
+        logger.warning("Held-out validation needs at least two independent documents.")
 
     tokenizer = Tokenizer(minimum_occurrence=TOKENIZER_MIN_OCCURRENCE)
-    tokenizer.train(train["Text"], vocab_length=TOKENIZER_VOCAB_SIZE, print_progress=False)
-
-    train_example = encode_text_and_annotations(tokenizer, train)
-    validation_example = encode_text_and_annotations(tokenizer, validation)
-    train_blocks = build_blocks(tokenizer, train["Text"], train_example, CONTEXT_SIZE, OVERLAP_TOKENS)
-    validation_blocks = build_blocks(tokenizer, validation["Text"], validation_example, CONTEXT_SIZE, OVERLAP_TOKENS)
+    tokenizer.train((document["Text"] for document in train), vocab_length=TOKENIZER_VOCAB_SIZE, print_progress=False)
+    train_blocks, _ = prepare_split(tokenizer, train, training=True)
+    validation_blocks, validation_offsets = prepare_split(tokenizer, validation, training=False)
 
     pad_id = max(tokenizer.vocab) + 1
     collate_batch = partial(collate_blocks, pad_id=pad_id)
@@ -419,7 +467,8 @@ if __name__ == "__main__":
         train_blocks, batch_size=BATCH_SIZE, shuffle=args.epochs > 0, generator=train_rng, collate_fn=collate_training_batch,
     )
     validation_batches = DataLoader(validation_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
-    pos_weight = estimate_pos_weight(train_batches, max_pos_weight=MAX_POS_WEIGHT)
+    weight_batches = DataLoader(train_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
+    pos_weight = estimate_pos_weight(weight_batches, max_pos_weight=MAX_POS_WEIGHT)
     criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight).to(device)
     torch.manual_seed(SEED)
     model_config = dict(
@@ -434,31 +483,12 @@ if __name__ == "__main__":
     model = SemanticAnnotationModel(**model_config).to(device)
     optimizer = OPTIMIZER(model.parameters(), lr=learning_rate)
 
-    print(f"One-document smoke test using document {document['id']}")
     if args.epochs and BOUNDARY_LOSS_WEIGHT:
         print(f"Training loss includes boundary ranking (weight {BOUNDARY_LOSS_WEIGHT:g}, logit margin {BOUNDARY_MARGIN:g})")
-    for name, example, blocks in (
-        ("Train", train_example, train_blocks),
-        ("Validation", validation_example, validation_blocks),
-    ):
-        block_count = len(blocks)
-        print(
-            f"{name}: {len(example['input_ids'])} BPE tokens, "
-            f"{len(example['targets'])} span targets, "
-            f"{block_count} {'block' if block_count == 1 else 'blocks'}"
-        )
-        support = Counter(role for _, _, role in example["targets"])
-        print(f"{name} role support " + ", ".join(f"{role}={support[role]}" for role in ID_TO_ROLE))
-
-    document_id = document["id"]
-    validation_offsets = {
-        token: cut + character for character, token in token_offsets_by_character(
-            tokenizer, validation["Text"], validation_example["input_ids"],
-        ).items()
-    }
     validation_gold = {
-        (document_id, cut + annotation["Start"], cut + annotation["End"], annotation["Element"])
-        for annotation in validation["Annotations"]
+        (document["id"], annotation["Start"], annotation["End"], annotation["Element"])
+        for document in validation
+        for annotation in document["Annotations"]
     }
     metadata = {
         "model_config": model_config,
@@ -468,11 +498,7 @@ if __name__ == "__main__":
         "batch_size": BATCH_SIZE,
         "overlap_tokens": OVERLAP_TOKENS,
         "seed": SEED,
-        "split": {
-            "document_id": document_id,
-            "annotation_sha256": document_fingerprint(document),
-            "validation_start": cut,
-        },
+        "split": split_manifest(train, validation, args.train_ratio, SEED),
     }
     first_epoch, total_steps, best_epoch, best_f1 = 1, 0, 0, -1.0
     if args.epochs:
@@ -487,8 +513,12 @@ if __name__ == "__main__":
         best_path = output_dir / "best.pt"
         if args.resume:
             checkpoint = torch.load(latest_path, map_location="cpu", weights_only=True)
+            if checkpoint["metadata"]["split"] != metadata["split"]:
+                parser.error("Checkpoint split or annotation files have changed. Start a fresh run for this dataset.")
+            if checkpoint.get("train_require_piece_boundaries", False) != REQUIRE_TOKENIZER_PIECE_BOUNDARIES:
+                parser.error("Checkpoint used different training span boundaries. Start a fresh run for this setup.")
             if checkpoint["metadata"] != metadata or not torch.equal(checkpoint["pos_weight"], pos_weight):
-                parser.error("Checkpoint configuration or data does not match the current smoke-test setup")
+                parser.error("Checkpoint configuration does not match the current training setup")
             if checkpoint.get("optimizer_name", "Adam") != OPTIMIZER.__name__:
                 parser.error(f"The checkpoint optimizer does not match {OPTIMIZER.__name__}")
             if checkpoint["epoch"] >= args.epochs:
@@ -503,10 +533,16 @@ if __name__ == "__main__":
                 torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
             first_epoch = checkpoint["epoch"] + 1
             total_steps = checkpoint["optimizer_steps"]
-            best_epoch = checkpoint["best_epoch"]
-            best_f1 = checkpoint["best_f1"]
-            if best_epoch == checkpoint["epoch"]:
-                save_checkpoint(best_path, checkpoint)
+            if (
+                checkpoint.get("same_role_overlap_threshold") == SAME_ROLE_OVERLAP_THRESHOLD
+                and checkpoint.get("require_piece_boundaries", False) == REQUIRE_TOKENIZER_PIECE_BOUNDARIES
+            ):
+                best_epoch = checkpoint["best_epoch"]
+                best_f1 = checkpoint["best_f1"]
+                if best_epoch == checkpoint["epoch"]:
+                    save_checkpoint(best_path, checkpoint)
+            else:
+                print("Validation filtering changed. Comparing best F1 from the resumed epochs.")
         elif latest_path.exists() or best_path.exists():
             parser.error("Checkpoint files already exist in --output-dir. Use --resume or choose another directory")
         print(f"Checkpoints under {output_dir}")
@@ -519,26 +555,31 @@ if __name__ == "__main__":
         )
         validation_loss, _, token_predictions = run_epoch(
             model, validation_batches, criterion, device, threshold=SCORE_THRESHOLD,
+            same_role_overlap_threshold=SAME_ROLE_OVERLAP_THRESHOLD,
         )
         predictions = {
-            (document_id, validation_offsets[start], validation_offsets[end], role)
-            for start, end, role in token_predictions
+            (document_id, validation_offsets[document_id][start], validation_offsets[document_id][end], role)
+            for document_id, start, end, role in token_predictions
         }
-        metrics = span_metrics(predictions, validation_gold)
-        micro = metrics["micro"]
+        metrics = span_metrics(predictions, validation_gold) if validation else None
         total_steps += steps
         train_display = f"{train_loss:.6f}" if train_loss is not None else "unavailable"
         validation_display = f"{validation_loss:.6f}" if validation_loss is not None else "unavailable"
-        print(
-            f"Epoch {epoch} | updates {steps} | train loss {train_display} | validation loss {validation_display} "
-            f"| validation exact span P {micro['precision']:.4f} R {micro['recall']:.4f} F1 {micro['f1']:.4f}"
-        )
-        print("Validation role F1 " + ", ".join(f"{role}={score['f1']:.4f}" for role, score in metrics["roles"].items()))
+        summary = f"Epoch {epoch} | updates {steps} | train loss {train_display} | validation loss {validation_display}"
+        if metrics is None:
+            print(summary + " | validation exact span scores unavailable")
+        else:
+            micro = metrics["micro"]
+            print(
+                summary + f" | validation exact span P {micro['precision']:.4f} "
+                f"R {micro['recall']:.4f} F1 {micro['f1']:.4f}"
+            )
+            print("Validation role F1 " + ", ".join(f"{role}={score['f1']:.4f}" for role, score in metrics["roles"].items()))
 
         if epoch:
-            is_best = micro["f1"] > best_f1
+            is_best = metrics is not None and metrics["micro"]["f1"] > best_f1
             if is_best:
-                best_f1, best_epoch = micro["f1"], epoch
+                best_f1, best_epoch = metrics["micro"]["f1"], epoch
             checkpoint = {
                 "metadata": metadata,
                 "model": model.state_dict(),
@@ -547,6 +588,9 @@ if __name__ == "__main__":
                 "pos_weight": pos_weight,
                 "boundary_loss_weight": BOUNDARY_LOSS_WEIGHT,
                 "boundary_margin": BOUNDARY_MARGIN,
+                "same_role_overlap_threshold": SAME_ROLE_OVERLAP_THRESHOLD,
+                "require_piece_boundaries": REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
+                "train_require_piece_boundaries": REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
                 "epoch": epoch,
                 "optimizer_steps": total_steps,
                 "best_epoch": best_epoch,
@@ -565,4 +609,13 @@ if __name__ == "__main__":
                 save_checkpoint(best_path, checkpoint)
 
     if args.epochs:
-        export_training_predictions(output_dir, documents, data_dir, device, args.export_threshold)
+        documents_by_id = {document["id"]: document for document in documents}
+        prediction_document = next((
+            documents_by_id[filename]
+            for suffix in ANNOTATION_SUFFIXES
+            if (filename := PREDICTION_DOCUMENT_STEM + suffix) in documents_by_id
+        ), None)
+        if prediction_document is None:
+            logger.warning("Prediction export skipped: %s.annotations.json is missing.", PREDICTION_DOCUMENT_STEM)
+        else:
+            export_document_predictions(output_dir, prediction_document, device, args.export_threshold)

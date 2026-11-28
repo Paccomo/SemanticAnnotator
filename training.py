@@ -5,7 +5,7 @@ from tempfile import NamedTemporaryFile
 
 import torch
 
-from inference import select_token_spans
+from inference import SAME_ROLE_OVERLAP_THRESHOLD, filter_boundary_variants, update_span_scores
 from semantic_annotation_model import ID_TO_ROLE
 
 
@@ -33,13 +33,14 @@ def compute_boundary_loss(scores, boundary_gold, boundary_mistakes, margin):
 
 def run_epoch(
     model, batches, criterion, device, optimizer=None, threshold=None, *, boundary_loss_weight=0.0, boundary_margin=0.5,
+    same_role_overlap_threshold=SAME_ROLE_OVERLAP_THRESHOLD,
 ):
     training = optimizer is not None
     model.train(training)
     loss_sum = 0.0
     label_count = 0
     optimizer_steps = 0
-    predictions = set()
+    span_scores = {}
     with torch.set_grad_enabled(training):
         for batch_index, batch in enumerate(batches, start=1):
             gold_targets = batch["gold_targets"].to(device)
@@ -68,9 +69,12 @@ def run_epoch(
             loss_sum += batch_loss * gold_targets.numel()
             label_count += gold_targets.numel()
             if threshold is not None:
-                predictions.update(select_token_spans(scores, spans, batch["block_starts"], threshold))
+                update_span_scores(
+                    span_scores, scores, spans, batch["block_starts"], threshold, document_ids=batch.get("document_ids"),
+                )
 
     average_loss = loss_sum / label_count if label_count else None
+    predictions = filter_boundary_variants(span_scores, same_role_overlap_threshold)
     return average_loss, optimizer_steps, predictions
 
 
