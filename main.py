@@ -181,9 +181,15 @@ def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int
 
 def collate_blocks(blocks, pad_id):
     sequences = [torch.tensor(block["input_ids"], dtype=torch.long) for block in blocks]
+    candidate_spans = []
+    for row, block in enumerate(blocks):
+        length = len(block["input_ids"])
+        boundaries = sorted({offset for offset in block["character_boundaries"] if 0 <= offset <= length})
+        candidate_spans.extend((row, start, end) for start, end in combinations(boundaries, 2))
     return {
         "input_ids": pad_sequence(sequences, batch_first=True, padding_value=pad_id),
         "character_boundaries": [block["character_boundaries"] for block in blocks],
+        "candidate_spans": torch.tensor(candidate_spans, dtype=torch.long).reshape(-1, 3),
         "targets": [block["targets"] for block in blocks],
     }
 
