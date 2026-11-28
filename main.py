@@ -16,7 +16,7 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 from dataset import ANNOTATION_SUFFIXES, load_dataset, split_documents, split_manifest
-from inference import predict_annotations, write_annotation_json
+from inference import SAME_ROLE_OVERLAP_THRESHOLD, predict_annotations, write_annotation_json
 from semantic_annotation_model import ID_TO_ROLE, ROLE_TO_ID, SemanticAnnotationModel
 from tokenizer import Tokenizer
 from training import run_epoch, save_checkpoint, span_metrics
@@ -38,13 +38,13 @@ BATCH_SIZE = 2
 EPOCHS = 56
 LEARNING_RATE = 3e-4
 OPTIMIZER = torch.optim.Adam
-MAX_POS_WEIGHT = 10000  # Set a number >= 1 to cap the training-derived weights.
-BOUNDARY_LOSS_WEIGHT = 0.65
+MAX_POS_WEIGHT = 3000  # Set a number >= 1 to cap the training-derived weights.
+BOUNDARY_LOSS_WEIGHT = 1
 BOUNDARY_MARGIN = 0.5  # Required gap between gold and incorrect logits for the same role.
 SEED = 42
 TRAIN_RATIO = 0.9
 DEFAULT_DEVICE = "cuda"
-SCORE_THRESHOLD = 0.95
+SCORE_THRESHOLD = 0.85
 PREDICTION_DOCUMENT_STEM = "1"
 
 PERIOD_ABBREVIATIONS = frozenset({
@@ -353,11 +353,14 @@ def export_document_predictions(output_dir, document, device, threshold_override
     model = SemanticAnnotationModel(**config).to(device)
     model.load_state_dict(checkpoint["model"])
     threshold = metadata["decoder_threshold"] if threshold_override is None else threshold_override
-    annotations = predict_annotations(model, batches, token_to_character, device, threshold)
+    overlap_threshold = checkpoint.get("same_role_overlap_threshold", SAME_ROLE_OVERLAP_THRESHOLD)
+    annotations = predict_annotations(
+        model, batches, token_to_character, device, threshold, same_role_overlap_threshold=overlap_threshold,
+    )
 
     stem = document["id"].rsplit(".", 2)[0]
     threshold_suffix = "" if threshold_override is None else f".threshold-{threshold_override:g}"
-    path = output_dir / f"{stem}.final{threshold_suffix}.predictions.json"
+    path = output_dir / f"{stem}.final{threshold_suffix}.annotations.json"
     write_annotation_json(path, text, annotations)
     print(
         f"Exported {len(annotations):,} predictions for {document['id']} from epoch {checkpoint['epoch']} "
@@ -491,10 +494,13 @@ if __name__ == "__main__":
                 torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
             first_epoch = checkpoint["epoch"] + 1
             total_steps = checkpoint["optimizer_steps"]
-            best_epoch = checkpoint["best_epoch"]
-            best_f1 = checkpoint["best_f1"]
-            if best_epoch == checkpoint["epoch"]:
-                save_checkpoint(best_path, checkpoint)
+            if checkpoint.get("same_role_overlap_threshold") == SAME_ROLE_OVERLAP_THRESHOLD:
+                best_epoch = checkpoint["best_epoch"]
+                best_f1 = checkpoint["best_f1"]
+                if best_epoch == checkpoint["epoch"]:
+                    save_checkpoint(best_path, checkpoint)
+            else:
+                print("Validation filtering changed. Comparing best F1 from the resumed epochs.")
         elif latest_path.exists() or best_path.exists():
             parser.error("Checkpoint files already exist in --output-dir. Use --resume or choose another directory")
         print(f"Checkpoints under {output_dir}")
@@ -507,6 +513,7 @@ if __name__ == "__main__":
         )
         validation_loss, _, token_predictions = run_epoch(
             model, validation_batches, criterion, device, threshold=SCORE_THRESHOLD,
+            same_role_overlap_threshold=SAME_ROLE_OVERLAP_THRESHOLD,
         )
         predictions = {
             (document_id, validation_offsets[document_id][start], validation_offsets[document_id][end], role)
@@ -539,6 +546,7 @@ if __name__ == "__main__":
                 "pos_weight": pos_weight,
                 "boundary_loss_weight": BOUNDARY_LOSS_WEIGHT,
                 "boundary_margin": BOUNDARY_MARGIN,
+                "same_role_overlap_threshold": SAME_ROLE_OVERLAP_THRESHOLD,
                 "epoch": epoch,
                 "optimizer_steps": total_steps,
                 "best_epoch": best_epoch,
