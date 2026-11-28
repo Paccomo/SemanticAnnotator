@@ -4,11 +4,12 @@ import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from functools import partial
-from itertools import accumulate
+from itertools import accumulate, combinations
 from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
+from semantic_annotation_model import SemanticAnnotationModel
 from tokenizer import Tokenizer
 
 logger = logging.getLogger(__name__)
@@ -234,6 +235,15 @@ if __name__ == "__main__":
     collate_batch = partial(collate_blocks, pad_id=pad_id)
     train_batches = DataLoader(train_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
     validation_batches = DataLoader(validation_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
+    model = SemanticAnnotationModel(
+        vocab_size=pad_id + 1,
+        n_embed=128,
+        n_head=4,
+        n_layer=2,
+        block_size=CONTEXT_SIZE,
+        dropout=0.1,
+        pad_id=pad_id,
+    ).eval()
     # tokenizer.print_training_data()
 
     for name, example, blocks, batches in (
@@ -246,8 +256,16 @@ if __name__ == "__main__":
             f"{len(example['targets'])} span targets, "
             f"{block_count} {'block' if block_count == 1 else 'blocks'}"
         )
-        batch_shapes = [tuple(batch["input_ids"].shape) for batch in batches]
+        batch_shapes = []
+        score_shapes = []
+        with torch.inference_mode():
+            for batch in batches:
+                input_ids = batch["input_ids"]
+                scores = model(input_ids, spans=batch["candidate_spans"])
+                batch_shapes.append(tuple(input_ids.shape))
+                score_shapes.append(tuple(scores.shape))
         print(f"{name} batch shapes {batch_shapes}")
+        print(f"{name} score shapes {score_shapes}")
 
     # for block in train_blocks:
     #     print("---> " + tokenizer.decode(block["input_ids"]))
