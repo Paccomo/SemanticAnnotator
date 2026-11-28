@@ -5,6 +5,7 @@ from tempfile import NamedTemporaryFile
 
 import torch
 
+from inference import select_token_spans
 from semantic_annotation_model import ID_TO_ROLE
 
 
@@ -46,11 +47,7 @@ def run_epoch(model, batches, criterion, device, optimizer=None, threshold=None)
             loss_sum += batch_loss * gold_targets.numel()
             label_count += gold_targets.numel()
             if threshold is not None:
-                span_indices, role_ids = (scores.detach().sigmoid() >= threshold).nonzero(as_tuple=True)
-                selected_spans = spans[span_indices].cpu().tolist()
-                for (row, start, end), role_id in zip(selected_spans, role_ids.cpu().tolist(), strict=True):
-                    offset = batch["block_starts"][row]
-                    predictions.add((offset + start, offset + end, ID_TO_ROLE[role_id]))
+                predictions.update(select_token_spans(scores, spans, batch["block_starts"], threshold))
 
     average_loss = loss_sum / label_count if label_count else None
     return average_loss, optimizer_steps, predictions

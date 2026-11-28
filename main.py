@@ -15,6 +15,7 @@ from tempfile import mkdtemp
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
+from inference import predict_annotations, write_annotation_json
 from semantic_annotation_model import ID_TO_ROLE, ROLE_TO_ID, SemanticAnnotationModel
 from tokenizer import Tokenizer
 from training import run_epoch, save_checkpoint, span_metrics
@@ -33,7 +34,7 @@ N_LAYER = 2
 DROPOUT = 0.1
 
 BATCH_SIZE = 2
-EPOCHS = 20
+EPOCHS = 14
 LEARNING_RATE = 3e-4
 OPTIMIZER = torch.optim.Adam
 MAX_POS_WEIGHT = 10000  # Set a number >= 1 to cap the training-derived weights.
@@ -257,8 +258,56 @@ def estimate_pos_weight(train_batches, max_pos_weight=None):
     return weights.masked_fill(positive_counts == 0, 1.0)
 
 
+def document_fingerprint(document):
+    return hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def export_training_predictions(output_dir, documents, data_dir, device, threshold_override):
+    checkpoint = torch.load(output_dir / "latest.pt", map_location="cpu", weights_only=True)
+    metadata = checkpoint["metadata"]
+    if tuple(metadata["roles"]) != ID_TO_ROLE:
+        raise ValueError("Checkpoint role mapping does not match the model role inventory")
+
+    split = metadata["split"]
+    document = next((record for record in documents if record["id"] == split["document_id"]), None)
+    if document is None or document_fingerprint(document) != split["annotation_sha256"]:
+        raise ValueError(f"The training document {split['document_id']!r} does not match the checkpoint")
+    source_path = data_dir / f"{document['id']}.txt"
+    if source_path.is_file():
+        with source_path.open(encoding="utf-8", newline="") as source:
+            if source.read() != document["Text"]:
+                raise ValueError(f"{source_path} differs from the Text in its annotation JSON")
+    text = document["Text"][:split["validation_start"]]
+
+    tokenizer = Tokenizer()
+    tokenizer.vocab = metadata["tokenizer"]["vocab"]
+    tokenizer.merges = metadata["tokenizer"]["merges"]
+    input_ids = tokenizer.encode(text)
+    token_to_character = {
+        token: character for character, token in token_offsets_by_character(tokenizer, text, input_ids).items()
+    }
+    config = metadata["model_config"]
+    blocks = build_blocks(
+        tokenizer, text, {"input_ids": input_ids, "targets": []}, config["block_size"], metadata["overlap_tokens"],
+    )
+    batches = DataLoader(
+        blocks, batch_size=metadata["batch_size"], collate_fn=partial(collate_blocks, pad_id=config["pad_id"]),
+    )
+    model = SemanticAnnotationModel(**config).to(device)
+    model.load_state_dict(checkpoint["model"])
+    threshold = metadata["decoder_threshold"] if threshold_override is None else threshold_override
+    annotations = predict_annotations(model, batches, token_to_character, device, threshold)
+
+    filename = "train.final.predictions.json"
+    if threshold_override is not None:
+        filename = f"train.final.threshold-{threshold_override:g}.predictions.json"
+    path = output_dir / filename
+    write_annotation_json(path, text, annotations)
+    print(f"Exported {len(annotations):,} predictions from epoch {checkpoint['epoch']} at threshold {threshold:g} to {path}")
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train on the current one-document smoke-test split.")
+    parser = argparse.ArgumentParser(description="Train on the one-document smoke-test split and export final predictions.")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default=DEFAULT_DEVICE)
     parser.add_argument(
         "--epochs", type=int, default=EPOCHS, help=f"Total epochs (default {EPOCHS}), or 0 for a forward-only check.",
@@ -268,6 +317,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--output-dir", type=Path, help="Checkpoint directory. Defaults to a new run under build/training.")
     parser.add_argument("--resume", action="store_true", help="Continue from latest.pt in --output-dir.")
+    parser.add_argument("--export-threshold", type=float, help="Override the checkpoint threshold for export only.")
     args = parser.parse_args()
     if args.epochs < 0:
         parser.error("--epochs must be nonnegative")
@@ -276,6 +326,8 @@ if __name__ == "__main__":
         parser.error("The learning rate must be finite and positive")
     if args.resume and (args.output_dir is None or args.epochs == 0):
         parser.error("--resume requires --output-dir and a positive --epochs total")
+    if args.export_threshold is not None and not 0 <= args.export_threshold <= 1:
+        parser.error("--export-threshold must be between 0 and 1")
     device_type = args.device
     if device_type == "auto":
         device_type = "cuda" if torch.cuda.is_available() else "cpu"
@@ -377,7 +429,7 @@ if __name__ == "__main__":
         "seed": SEED,
         "split": {
             "document_id": document_id,
-            "annotation_sha256": hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest(),
+            "annotation_sha256": document_fingerprint(document),
             "validation_start": cut,
         },
     }
@@ -467,3 +519,6 @@ if __name__ == "__main__":
             save_checkpoint(latest_path, checkpoint)
             if is_best:
                 save_checkpoint(best_path, checkpoint)
+
+    if args.epochs:
+        export_training_predictions(output_dir, documents, data_dir, device, args.export_threshold)
