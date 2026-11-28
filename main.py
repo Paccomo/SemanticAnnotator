@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
-from semantic_annotation_model import SemanticAnnotationModel
+from semantic_annotation_model import ID_TO_ROLE, ROLE_TO_ID, SemanticAnnotationModel
 from tokenizer import Tokenizer
 
 logger = logging.getLogger(__name__)
@@ -187,10 +187,23 @@ def collate_blocks(blocks, pad_id):
         length = len(block["input_ids"])
         boundaries = sorted({offset for offset in block["character_boundaries"] if 0 <= offset <= length})
         candidate_spans.extend((row, start, end) for start, end in combinations(boundaries, 2))
+
+    gold_targets = torch.zeros((len(candidate_spans), len(ID_TO_ROLE)), dtype=torch.float32)
+    for row, block in enumerate(blocks):
+        for start, end, role in block["targets"]:
+            span = (row, start, end)
+            candidate_index = bisect_left(candidate_spans, span)
+            if candidate_index == len(candidate_spans) or candidate_spans[candidate_index] != span:
+                raise ValueError(f"No candidate for gold span ({start}, {end}, {role!r}) in batch row {row}")
+            if not isinstance(role, str) or role not in ROLE_TO_ID:
+                raise ValueError(f"Unsupported gold role {role!r} for span ({start}, {end}) in batch row {row}")
+            gold_targets[candidate_index, ROLE_TO_ID[role]] = 1.0
+
     return {
         "input_ids": pad_sequence(sequences, batch_first=True, padding_value=pad_id),
         "character_boundaries": [block["character_boundaries"] for block in blocks],
         "candidate_spans": torch.tensor(candidate_spans, dtype=torch.long).reshape(-1, 3),
+        "gold_targets": gold_targets,
         "targets": [block["targets"] for block in blocks],
     }
 
@@ -262,6 +275,8 @@ if __name__ == "__main__":
             for batch in batches:
                 input_ids = batch["input_ids"]
                 scores = model(input_ids, spans=batch["candidate_spans"])
+                if scores.shape != batch["gold_targets"].shape:
+                    raise RuntimeError("Span scores and gold targets must have the same shape")
                 batch_shapes.append(tuple(input_ids.shape))
                 score_shapes.append(tuple(scores.shape))
         print(f"{name} batch shapes {batch_shapes}")
