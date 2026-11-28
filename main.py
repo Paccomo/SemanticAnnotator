@@ -1,20 +1,46 @@
+import argparse
+import hashlib
 import json
 import logging
+import math
+import platform
 import re
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from collections.abc import Iterable
 from functools import partial
 from itertools import accumulate, combinations
 from pathlib import Path
+from tempfile import mkdtemp
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 from semantic_annotation_model import ID_TO_ROLE, ROLE_TO_ID, SemanticAnnotationModel
 from tokenizer import Tokenizer
+from training import run_epoch, save_checkpoint, span_metrics
 
 logger = logging.getLogger(__name__)
+
+# Hyperparameters and run defaults
+TOKENIZER_VOCAB_SIZE = 300
+TOKENIZER_MIN_OCCURRENCE = 4
 CONTEXT_SIZE = 384
+OVERLAP_TOKENS = 32
+
+N_EMBED = 128
+N_HEAD = 4
+N_LAYER = 2
+DROPOUT = 0.1
+
 BATCH_SIZE = 2
+EPOCHS = 20
+LEARNING_RATE = 3e-4
+OPTIMIZER = torch.optim.Adam
+MAX_POS_WEIGHT = 10000  # Set a number >= 1 to cap the training-derived weights.
+SEED = 42
+DEFAULT_DEVICE = "auto"
+SCORE_THRESHOLD = 0.8
+
 PERIOD_ABBREVIATIONS = frozenset({
     "d", "dr", "g", "kt", "m", "min", "mln", "mlrd", "nr", "pan", "pvz",
     "proc", "prof", "sek", "t", "tūkst", "val", "y",
@@ -149,6 +175,7 @@ def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int
         first_boundary = bisect_left(character_cuts, start)
         past_last_boundary = bisect_right(character_cuts, end)
         blocks.append({
+            "start_token": start,
             "input_ids": input_ids[start:end],
             "character_boundaries": [
                 token_offset - start for token_offset in character_cuts[first_boundary:past_last_boundary]
@@ -201,6 +228,7 @@ def collate_blocks(blocks, pad_id):
 
     return {
         "input_ids": pad_sequence(sequences, batch_first=True, padding_value=pad_id),
+        "block_starts": [block.get("start_token") for block in blocks],
         "character_boundaries": [block["character_boundaries"] for block in blocks],
         "candidate_spans": torch.tensor(candidate_spans, dtype=torch.long).reshape(-1, 3),
         "gold_targets": gold_targets,
@@ -208,8 +236,57 @@ def collate_blocks(blocks, pad_id):
     }
 
 
+def estimate_pos_weight(train_batches, max_pos_weight=None):
+    if max_pos_weight is not None and (not math.isfinite(max_pos_weight) or max_pos_weight < 1):
+        raise ValueError("max_pos_weight must be finite and at least 1")
+
+    positive_counts = torch.zeros(len(ID_TO_ROLE), dtype=torch.long)
+    candidate_count = 0
+    for batch in train_batches:
+        gold_targets = batch["gold_targets"]
+        positive_counts += gold_targets.sum(dim=0, dtype=torch.long)
+        candidate_count += gold_targets.shape[0]
+    if candidate_count == 0:
+        raise ValueError("The training split contains no eligible span candidates")
+
+    negative_counts = candidate_count - positive_counts
+    weights = (negative_counts / positive_counts.clamp_min(1)).clamp(min=1.0, max=max_pos_weight)
+    missing_roles = [role for role, count in zip(ID_TO_ROLE, positive_counts.tolist()) if count == 0]
+    if missing_roles:
+        logger.warning("Using positive weight 1 for roles with no training positives: %s", ", ".join(missing_roles))
+    return weights.masked_fill(positive_counts == 0, 1.0)
+
+
 if __name__ == "__main__":
-    data_dir = Path(__file__).resolve().parent / "Data"
+    parser = argparse.ArgumentParser(description="Train on the current one-document smoke-test split.")
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default=DEFAULT_DEVICE)
+    parser.add_argument(
+        "--epochs", type=int, default=EPOCHS, help=f"Total epochs (default {EPOCHS}), or 0 for a forward-only check.",
+    )
+    parser.add_argument(
+        "--learning-rate", type=float, help=f"{OPTIMIZER.__name__} learning rate (fresh-run default {LEARNING_RATE:g}).",
+    )
+    parser.add_argument("--output-dir", type=Path, help="Checkpoint directory. Defaults to a new run under build/training.")
+    parser.add_argument("--resume", action="store_true", help="Continue from latest.pt in --output-dir.")
+    args = parser.parse_args()
+    if args.epochs < 0:
+        parser.error("--epochs must be nonnegative")
+    learning_rate = args.learning_rate if args.learning_rate is not None else LEARNING_RATE
+    if not math.isfinite(learning_rate) or learning_rate <= 0:
+        parser.error("The learning rate must be finite and positive")
+    if args.resume and (args.output_dir is None or args.epochs == 0):
+        parser.error("--resume requires --output-dir and a positive --epochs total")
+    device_type = args.device
+    if device_type == "auto":
+        device_type = "cuda" if torch.cuda.is_available() else "cpu"
+    elif device_type == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA was requested but is unavailable in this PyTorch environment")
+    device = torch.device(device_type)
+    device_name = f"CUDA ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else "CPU"
+    print(f"Using {device_name}")
+
+    project_dir = Path(__file__).resolve().parent
+    data_dir = project_dir / "Data"
     documents = load_dataset(data_dir)
 
     if len(documents) != 1: # TODO Remove 1 doc limit after enough data is created
@@ -236,32 +313,40 @@ if __name__ == "__main__":
         ],
     }
 
-    tokenizer = Tokenizer()
-    tokenizer.train(train["Text"], 300, False)
+    tokenizer = Tokenizer(minimum_occurrence=TOKENIZER_MIN_OCCURRENCE)
+    tokenizer.train(train["Text"], vocab_length=TOKENIZER_VOCAB_SIZE, print_progress=False)
 
     train_example = encode_text_and_annotations(tokenizer, train)
     validation_example = encode_text_and_annotations(tokenizer, validation)
-    train_blocks = build_blocks(tokenizer, train["Text"], train_example, CONTEXT_SIZE)
-    validation_blocks = build_blocks(tokenizer, validation["Text"], validation_example, CONTEXT_SIZE)
+    train_blocks = build_blocks(tokenizer, train["Text"], train_example, CONTEXT_SIZE, OVERLAP_TOKENS)
+    validation_blocks = build_blocks(tokenizer, validation["Text"], validation_example, CONTEXT_SIZE, OVERLAP_TOKENS)
 
     pad_id = max(tokenizer.vocab) + 1
     collate_batch = partial(collate_blocks, pad_id=pad_id)
-    train_batches = DataLoader(train_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
+    train_rng = torch.Generator().manual_seed(SEED)
+    train_batches = DataLoader(
+        train_blocks, batch_size=BATCH_SIZE, shuffle=args.epochs > 0, generator=train_rng, collate_fn=collate_batch,
+    )
     validation_batches = DataLoader(validation_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
-    model = SemanticAnnotationModel(
+    pos_weight = estimate_pos_weight(train_batches, max_pos_weight=MAX_POS_WEIGHT)
+    criterion = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight).to(device)
+    torch.manual_seed(SEED)
+    model_config = dict(
         vocab_size=pad_id + 1,
-        n_embed=128,
-        n_head=4,
-        n_layer=2,
+        n_embed=N_EMBED,
+        n_head=N_HEAD,
+        n_layer=N_LAYER,
         block_size=CONTEXT_SIZE,
-        dropout=0.1,
+        dropout=DROPOUT,
         pad_id=pad_id,
-    ).eval()
-    # tokenizer.print_training_data()
+    )
+    model = SemanticAnnotationModel(**model_config).to(device)
+    optimizer = OPTIMIZER(model.parameters(), lr=learning_rate)
 
-    for name, example, blocks, batches in (
-        ("Train", train_example, train_blocks, train_batches),
-        ("Validation", validation_example, validation_blocks, validation_batches),
+    print(f"One-document smoke test using document {document['id']}")
+    for name, example, blocks in (
+        ("Train", train_example, train_blocks),
+        ("Validation", validation_example, validation_blocks),
     ):
         block_count = len(blocks)
         print(
@@ -269,18 +354,116 @@ if __name__ == "__main__":
             f"{len(example['targets'])} span targets, "
             f"{block_count} {'block' if block_count == 1 else 'blocks'}"
         )
-        batch_shapes = []
-        score_shapes = []
-        with torch.inference_mode():
-            for batch in batches:
-                input_ids = batch["input_ids"]
-                scores = model(input_ids, spans=batch["candidate_spans"])
-                if scores.shape != batch["gold_targets"].shape:
-                    raise RuntimeError("Span scores and gold targets must have the same shape")
-                batch_shapes.append(tuple(input_ids.shape))
-                score_shapes.append(tuple(scores.shape))
-        print(f"{name} batch shapes {batch_shapes}")
-        print(f"{name} score shapes {score_shapes}")
+        support = Counter(role for _, _, role in example["targets"])
+        print(f"{name} role support " + ", ".join(f"{role}={support[role]}" for role in ID_TO_ROLE))
 
-    # for block in train_blocks:
-    #     print("---> " + tokenizer.decode(block["input_ids"]))
+    document_id = document["id"]
+    validation_offsets = {
+        token: cut + character for character, token in token_offsets_by_character(
+            tokenizer, validation["Text"], validation_example["input_ids"],
+        ).items()
+    }
+    validation_gold = {
+        (document_id, cut + annotation["Start"], cut + annotation["End"], annotation["Element"])
+        for annotation in validation["Annotations"]
+    }
+    metadata = {
+        "model_config": model_config,
+        "tokenizer": {"vocab": tokenizer.vocab, "merges": tokenizer.merges},
+        "roles": ID_TO_ROLE,
+        "decoder_threshold": SCORE_THRESHOLD,
+        "batch_size": BATCH_SIZE,
+        "overlap_tokens": OVERLAP_TOKENS,
+        "seed": SEED,
+        "split": {
+            "document_id": document_id,
+            "annotation_sha256": hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest(),
+            "validation_start": cut,
+        },
+    }
+    first_epoch, total_steps, best_epoch, best_f1 = 1, 0, 0, -1.0
+    if args.epochs:
+        if args.output_dir is None:
+            training_dir = project_dir / "build" / "training"
+            training_dir.mkdir(parents=True, exist_ok=True)
+            output_dir = Path(mkdtemp(prefix="run-", dir=training_dir))
+        else:
+            output_dir = (project_dir / args.output_dir).resolve()
+            output_dir.mkdir(parents=True, exist_ok=True)
+        latest_path = output_dir / "latest.pt"
+        best_path = output_dir / "best.pt"
+        if args.resume:
+            checkpoint = torch.load(latest_path, map_location="cpu", weights_only=True)
+            if checkpoint["metadata"] != metadata or not torch.equal(checkpoint["pos_weight"], pos_weight):
+                parser.error("Checkpoint configuration or data does not match the current smoke-test setup")
+            if checkpoint.get("optimizer_name", "Adam") != OPTIMIZER.__name__:
+                parser.error(f"The checkpoint optimizer does not match {OPTIMIZER.__name__}")
+            if checkpoint["epoch"] >= args.epochs:
+                parser.error("--epochs must be greater than the checkpoint epoch")
+            model.load_state_dict(checkpoint["model"])
+            optimizer.load_state_dict(checkpoint["optimizer"])
+            if args.learning_rate is not None:
+                optimizer.param_groups[0]["lr"] = args.learning_rate
+            torch.set_rng_state(checkpoint["torch_rng"])
+            train_rng.set_state(checkpoint["train_rng"])
+            if device.type == "cuda" and checkpoint["cuda_rng"] is not None:
+                torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
+            first_epoch = checkpoint["epoch"] + 1
+            total_steps = checkpoint["optimizer_steps"]
+            best_epoch = checkpoint["best_epoch"]
+            best_f1 = checkpoint["best_f1"]
+            if best_epoch == checkpoint["epoch"]:
+                save_checkpoint(best_path, checkpoint)
+        elif latest_path.exists() or best_path.exists():
+            parser.error("Checkpoint files already exist in --output-dir. Use --resume or choose another directory")
+        print(f"Checkpoints under {output_dir}")
+
+    epochs = range(first_epoch, args.epochs + 1) if args.epochs else (0,)
+    for epoch in epochs:
+        train_loss, steps, _ = run_epoch(
+            model, train_batches, criterion, device, optimizer=optimizer if epoch else None,
+        )
+        validation_loss, _, token_predictions = run_epoch(
+            model, validation_batches, criterion, device, threshold=SCORE_THRESHOLD,
+        )
+        predictions = {
+            (document_id, validation_offsets[start], validation_offsets[end], role)
+            for start, end, role in token_predictions
+        }
+        metrics = span_metrics(predictions, validation_gold)
+        micro = metrics["micro"]
+        total_steps += steps
+        train_display = f"{train_loss:.6f}" if train_loss is not None else "unavailable"
+        validation_display = f"{validation_loss:.6f}" if validation_loss is not None else "unavailable"
+        print(
+            f"Epoch {epoch} | updates {steps} | train loss {train_display} | validation loss {validation_display} "
+            f"| validation exact span P {micro['precision']:.4f} R {micro['recall']:.4f} F1 {micro['f1']:.4f}"
+        )
+        print("Validation role F1 " + ", ".join(f"{role}={score['f1']:.4f}" for role, score in metrics["roles"].items()))
+
+        if epoch:
+            is_best = micro["f1"] > best_f1
+            if is_best:
+                best_f1, best_epoch = micro["f1"], epoch
+            checkpoint = {
+                "metadata": metadata,
+                "model": model.state_dict(),
+                "optimizer_name": OPTIMIZER.__name__,
+                "optimizer": optimizer.state_dict(),
+                "pos_weight": pos_weight,
+                "epoch": epoch,
+                "optimizer_steps": total_steps,
+                "best_epoch": best_epoch,
+                "best_f1": best_f1,
+                "selection_metric": "validation exact span micro F1",
+                "train_loss": train_loss,
+                "validation_loss": validation_loss,
+                "validation_metrics": metrics,
+                "torch_rng": torch.get_rng_state(),
+                "train_rng": train_rng.get_state(),
+                "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                "versions": {"python": platform.python_version(), "torch": str(torch.__version__)},
+            }
+            save_checkpoint(latest_path, checkpoint)
+            if is_best:
+                save_checkpoint(best_path, checkpoint)
