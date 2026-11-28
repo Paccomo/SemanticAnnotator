@@ -28,6 +28,7 @@ TOKENIZER_VOCAB_SIZE = 300
 TOKENIZER_MIN_OCCURRENCE = 4
 CONTEXT_SIZE = 384
 OVERLAP_TOKENS = 32
+REQUIRE_TOKENIZER_PIECE_BOUNDARIES = True  # Validation and export span candidates.
 
 N_EMBED = 384
 N_HEAD = 6
@@ -38,13 +39,13 @@ BATCH_SIZE = 2
 EPOCHS = 56
 LEARNING_RATE = 3e-4
 OPTIMIZER = torch.optim.Adam
-MAX_POS_WEIGHT = 3000  # Set a number >= 1 to cap the training-derived weights.
-BOUNDARY_LOSS_WEIGHT = 1
+MAX_POS_WEIGHT = 10000  # Set a number >= 1 to cap the training-derived weights.
+BOUNDARY_LOSS_WEIGHT = 0.65
 BOUNDARY_MARGIN = 0.5  # Required gap between gold and incorrect logits for the same role.
 SEED = 42
 TRAIN_RATIO = 0.9
 DEFAULT_DEVICE = "cuda"
-SCORE_THRESHOLD = 0.85
+SCORE_THRESHOLD = 0.95
 PREDICTION_DOCUMENT_STEM = "1"
 
 PERIOD_ABBREVIATIONS = frozenset({
@@ -112,7 +113,7 @@ def sentence_end_offsets(text: str):
 
 def build_blocks(
     tokenizer: Tokenizer, text: str, example: dict, max_tokens: int, overlap_tokens: int = 32, *,
-    protect_targets: bool = True,
+    protect_targets: bool = True, require_piece_boundaries: bool = False,
 ):
     if max_tokens < 1 or overlap_tokens < 0:
         raise ValueError("max_tokens must be positive and overlap_tokens must be nonnegative")
@@ -129,6 +130,18 @@ def build_blocks(
             changes[right] -= 1
     character_cuts = sorted(token_by_char.values())
     aligned_cuts = set(character_cuts)
+    candidate_cuts = character_cuts
+    candidate_cut_set = aligned_cuts
+    if require_piece_boundaries:
+        # Use the same pieces as BPE encoding and retain absolute token offsets.
+        candidate_cut_set = {
+            token_by_char[offset]
+            for piece in tokenizer.split_regex.finditer(text)
+            for offset in piece.span()
+            if offset in token_by_char
+        }
+        candidate_cuts = sorted(candidate_cut_set)
+
     safe_cuts = [
         cut for cut, crossing in enumerate(accumulate(changes))
         if crossing == 0 and cut in aligned_cuts
@@ -166,18 +179,18 @@ def build_blocks(
                 end, boundary, max_tokens, crossing_targets,
             )
 
-        first_boundary = bisect_left(character_cuts, start)
-        past_last_boundary = bisect_right(character_cuts, end)
+        first_boundary = bisect_left(candidate_cuts, start)
+        past_last_boundary = bisect_right(candidate_cuts, end)
         blocks.append({
             "start_token": start,
             "input_ids": input_ids[start:end],
             "character_boundaries": [
-                token_offset - start for token_offset in character_cuts[first_boundary:past_last_boundary]
+                token_offset - start for token_offset in candidate_cuts[first_boundary:past_last_boundary]
             ],
             "targets": [
                 (left - start, right - start, role)
                 for left, right, role in targets
-                if start <= left and right <= end
+                if start <= left and right <= end and left in candidate_cut_set and right in candidate_cut_set
             ],
         })
         covered_until = end
@@ -214,6 +227,7 @@ def prepare_split(tokenizer, documents, *, training):
         # Validation uses the same cuts as inference, without consulting gold spans.
         document_blocks = build_blocks(
             tokenizer, text, example, CONTEXT_SIZE, OVERLAP_TOKENS, protect_targets=training,
+            require_piece_boundaries=not training and REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
         )
         covered_targets = set()
         for block in document_blocks:
@@ -222,10 +236,16 @@ def prepare_split(tokenizer, documents, *, training):
             covered_targets.update((offset + start, offset + end, role) for start, end, role in block["targets"])
         missing = set(example["targets"]) - covered_targets
         if missing:
-            message = f"{document_id}: {len(missing)} gold spans are outside every full window"
             if training:
-                raise ValueError(message + ". Increase context size or overlap.")
-            logger.warning("%s. They count as missed during validation.", message)
+                raise ValueError(
+                    f"{document_id}: {len(missing)} gold spans are outside every full window. "
+                    "Increase context size or overlap."
+                )
+            logger.warning(
+                "%s: %d gold spans have no candidate under the validation window and boundary settings. "
+                "Exact-span metrics count them as misses.",
+                document_id, len(missing),
+            )
         if not training:
             offsets_by_document[document_id] = {
                 token: char for char, token in token_offsets_by_character(tokenizer, text, example["input_ids"]).items()
@@ -344,8 +364,10 @@ def export_document_predictions(output_dir, document, device, threshold_override
         token: character for character, token in token_offsets_by_character(tokenizer, text, input_ids).items()
     }
     config = metadata["model_config"]
+    require_piece_boundaries = checkpoint.get("require_piece_boundaries", REQUIRE_TOKENIZER_PIECE_BOUNDARIES)
     blocks = build_blocks(
         tokenizer, text, {"input_ids": input_ids, "targets": []}, config["block_size"], metadata["overlap_tokens"],
+        require_piece_boundaries=require_piece_boundaries,
     )
     batches = DataLoader(
         blocks, batch_size=metadata["batch_size"], collate_fn=partial(collate_blocks, pad_id=config["pad_id"]),
@@ -494,7 +516,10 @@ if __name__ == "__main__":
                 torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
             first_epoch = checkpoint["epoch"] + 1
             total_steps = checkpoint["optimizer_steps"]
-            if checkpoint.get("same_role_overlap_threshold") == SAME_ROLE_OVERLAP_THRESHOLD:
+            if (
+                checkpoint.get("same_role_overlap_threshold") == SAME_ROLE_OVERLAP_THRESHOLD
+                and checkpoint.get("require_piece_boundaries", False) == REQUIRE_TOKENIZER_PIECE_BOUNDARIES
+            ):
                 best_epoch = checkpoint["best_epoch"]
                 best_f1 = checkpoint["best_f1"]
                 if best_epoch == checkpoint["epoch"]:
@@ -547,6 +572,7 @@ if __name__ == "__main__":
                 "boundary_loss_weight": BOUNDARY_LOSS_WEIGHT,
                 "boundary_margin": BOUNDARY_MARGIN,
                 "same_role_overlap_threshold": SAME_ROLE_OVERLAP_THRESHOLD,
+                "require_piece_boundaries": REQUIRE_TOKENIZER_PIECE_BOUNDARIES,
                 "epoch": epoch,
                 "optimizer_steps": total_steps,
                 "best_epoch": best_epoch,
