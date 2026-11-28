@@ -7,12 +7,14 @@ import torch
 from semantic_annotation_model import ID_TO_ROLE
 
 
-def select_token_spans(scores, spans, block_starts, threshold):
+def select_token_spans(scores, spans, block_starts, threshold, *, document_ids=None):
     span_indices, role_ids = (scores.detach().sigmoid() >= threshold).nonzero(as_tuple=True)
     selected_spans = spans[span_indices].cpu().tolist()
     for (row, start, end), role_id in zip(selected_spans, role_ids.cpu().tolist(), strict=True):
         offset = block_starts[row]
-        yield offset + start, offset + end, ID_TO_ROLE[role_id]
+        span = (offset + start, offset + end, ID_TO_ROLE[role_id])
+        document_id = document_ids[row] if document_ids is not None else None
+        yield (document_id, *span) if document_id is not None else span
 
 
 def predict_annotations(model, batches, token_to_character, device, threshold):

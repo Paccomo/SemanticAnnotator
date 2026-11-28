@@ -68,7 +68,9 @@ def run_epoch(
             loss_sum += batch_loss * gold_targets.numel()
             label_count += gold_targets.numel()
             if threshold is not None:
-                predictions.update(select_token_spans(scores, spans, batch["block_starts"], threshold))
+                predictions.update(select_token_spans(
+                    scores, spans, batch["block_starts"], threshold, document_ids=batch.get("document_ids"),
+                ))
 
     average_loss = loss_sum / label_count if label_count else None
     return average_loss, optimizer_steps, predictions
