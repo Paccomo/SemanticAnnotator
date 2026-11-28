@@ -9,7 +9,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterable
 from functools import partial
-from itertools import accumulate, combinations
+from itertools import accumulate, chain, combinations
 from pathlib import Path
 from tempfile import mkdtemp
 import torch
@@ -38,9 +38,11 @@ EPOCHS = 14
 LEARNING_RATE = 3e-4
 OPTIMIZER = torch.optim.Adam
 MAX_POS_WEIGHT = 10000  # Set a number >= 1 to cap the training-derived weights.
+BOUNDARY_LOSS_WEIGHT = 0.25
+BOUNDARY_MARGIN = 0.5  # Required gap between gold and incorrect logits for the same role.
 SEED = 42
 DEFAULT_DEVICE = "auto"
-SCORE_THRESHOLD = 0.8
+SCORE_THRESHOLD = 0.7
 
 PERIOD_ABBREVIATIONS = frozenset({
     "d", "dr", "g", "kt", "m", "min", "mln", "mlrd", "nr", "pan", "pvz",
@@ -208,15 +210,41 @@ def build_blocks(tokenizer: Tokenizer, text: str, example: dict, max_tokens: int
     return blocks
 
 
-def collate_blocks(blocks, pad_id):
+def build_boundary_mistakes(candidate_spans, boundaries_by_row, gold_positions):
+    """Pair gold span-role labels with candidates that move one boundary."""
+    gold_spans = sorted(gold_positions)
+    mistakes = []
+    for gold_index, (candidate_index, role_id) in enumerate(gold_spans):
+        row, start, end = candidate_spans[candidate_index]
+        boundaries = boundaries_by_row[row]
+        wrong_spans = chain(
+            ((row, edge, end) for edge in boundaries if edge < end and edge != start),
+            ((row, start, edge) for edge in boundaries if start < edge and edge != end),
+        )
+        for wrong_span in wrong_spans:
+            # The sorted candidate list contains every pair of valid boundaries.
+            wrong_index = bisect_left(candidate_spans, wrong_span)
+            if (wrong_index, role_id) not in gold_positions:
+                mistakes.append((gold_index, wrong_index))
+
+    return {
+        "boundary_gold": torch.tensor(gold_spans, dtype=torch.long).reshape(-1, 2),
+        "boundary_mistakes": torch.tensor(mistakes, dtype=torch.long).reshape(-1, 2),
+    }
+
+
+def collate_blocks(blocks, pad_id, include_boundary_mistakes=False):
     sequences = [torch.tensor(block["input_ids"], dtype=torch.long) for block in blocks]
     candidate_spans = []
+    boundaries_by_row = []
     for row, block in enumerate(blocks):
         length = len(block["input_ids"])
         boundaries = sorted({offset for offset in block["character_boundaries"] if 0 <= offset <= length})
+        boundaries_by_row.append(boundaries)
         candidate_spans.extend((row, start, end) for start, end in combinations(boundaries, 2))
 
     gold_targets = torch.zeros((len(candidate_spans), len(ID_TO_ROLE)), dtype=torch.float32)
+    gold_positions = set()
     for row, block in enumerate(blocks):
         for start, end, role in block["targets"]:
             span = (row, start, end)
@@ -225,9 +253,12 @@ def collate_blocks(blocks, pad_id):
                 raise ValueError(f"No candidate for gold span ({start}, {end}, {role!r}) in batch row {row}")
             if not isinstance(role, str) or role not in ROLE_TO_ID:
                 raise ValueError(f"Unsupported gold role {role!r} for span ({start}, {end}) in batch row {row}")
-            gold_targets[candidate_index, ROLE_TO_ID[role]] = 1.0
+            role_id = ROLE_TO_ID[role]
+            gold_targets[candidate_index, role_id] = 1.0
+            if include_boundary_mistakes:
+                gold_positions.add((candidate_index, role_id))
 
-    return {
+    batch = {
         "input_ids": pad_sequence(sequences, batch_first=True, padding_value=pad_id),
         "block_starts": [block.get("start_token") for block in blocks],
         "character_boundaries": [block["character_boundaries"] for block in blocks],
@@ -235,6 +266,9 @@ def collate_blocks(blocks, pad_id):
         "gold_targets": gold_targets,
         "targets": [block["targets"] for block in blocks],
     }
+    if include_boundary_mistakes:
+        batch.update(build_boundary_mistakes(candidate_spans, boundaries_by_row, gold_positions))
+    return batch
 
 
 def estimate_pos_weight(train_batches, max_pos_weight=None):
@@ -324,6 +358,8 @@ if __name__ == "__main__":
     learning_rate = args.learning_rate if args.learning_rate is not None else LEARNING_RATE
     if not math.isfinite(learning_rate) or learning_rate <= 0:
         parser.error("The learning rate must be finite and positive")
+    if any(not math.isfinite(value) or value < 0 for value in (BOUNDARY_LOSS_WEIGHT, BOUNDARY_MARGIN)):
+        parser.error("BOUNDARY_LOSS_WEIGHT and BOUNDARY_MARGIN must be finite and nonnegative")
     if args.resume and (args.output_dir is None or args.epochs == 0):
         parser.error("--resume requires --output-dir and a positive --epochs total")
     if args.export_threshold is not None and not 0 <= args.export_threshold <= 1:
@@ -375,9 +411,12 @@ if __name__ == "__main__":
 
     pad_id = max(tokenizer.vocab) + 1
     collate_batch = partial(collate_blocks, pad_id=pad_id)
+    collate_training_batch = partial(
+        collate_blocks, pad_id=pad_id, include_boundary_mistakes=bool(args.epochs and BOUNDARY_LOSS_WEIGHT),
+    )
     train_rng = torch.Generator().manual_seed(SEED)
     train_batches = DataLoader(
-        train_blocks, batch_size=BATCH_SIZE, shuffle=args.epochs > 0, generator=train_rng, collate_fn=collate_batch,
+        train_blocks, batch_size=BATCH_SIZE, shuffle=args.epochs > 0, generator=train_rng, collate_fn=collate_training_batch,
     )
     validation_batches = DataLoader(validation_blocks, batch_size=BATCH_SIZE, collate_fn=collate_batch)
     pos_weight = estimate_pos_weight(train_batches, max_pos_weight=MAX_POS_WEIGHT)
@@ -396,6 +435,8 @@ if __name__ == "__main__":
     optimizer = OPTIMIZER(model.parameters(), lr=learning_rate)
 
     print(f"One-document smoke test using document {document['id']}")
+    if args.epochs and BOUNDARY_LOSS_WEIGHT:
+        print(f"Training loss includes boundary ranking (weight {BOUNDARY_LOSS_WEIGHT:g}, logit margin {BOUNDARY_MARGIN:g})")
     for name, example, blocks in (
         ("Train", train_example, train_blocks),
         ("Validation", validation_example, validation_blocks),
@@ -474,6 +515,7 @@ if __name__ == "__main__":
     for epoch in epochs:
         train_loss, steps, _ = run_epoch(
             model, train_batches, criterion, device, optimizer=optimizer if epoch else None,
+            boundary_loss_weight=BOUNDARY_LOSS_WEIGHT, boundary_margin=BOUNDARY_MARGIN,
         )
         validation_loss, _, token_predictions = run_epoch(
             model, validation_batches, criterion, device, threshold=SCORE_THRESHOLD,
@@ -503,6 +545,8 @@ if __name__ == "__main__":
                 "optimizer_name": OPTIMIZER.__name__,
                 "optimizer": optimizer.state_dict(),
                 "pos_weight": pos_weight,
+                "boundary_loss_weight": BOUNDARY_LOSS_WEIGHT,
+                "boundary_margin": BOUNDARY_MARGIN,
                 "epoch": epoch,
                 "optimizer_steps": total_steps,
                 "best_epoch": best_epoch,

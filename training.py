@@ -17,7 +17,23 @@ def compute_span_loss(scores, gold_targets, criterion):
     return criterion(scores, gold_targets)
 
 
-def run_epoch(model, batches, criterion, device, optimizer=None, threshold=None):
+def compute_boundary_loss(scores, boundary_gold, boundary_mistakes, margin):
+    if boundary_mistakes.numel() == 0:
+        return scores.new_zeros(())
+
+    correct_indices, roles = boundary_gold.unbind(dim=1)
+    gold_indices, wrong_indices = boundary_mistakes.unbind(dim=1)
+    correct_scores = scores[correct_indices, roles]
+    wrong_scores = scores[wrong_indices, roles[gold_indices]]
+    violations = (margin + wrong_scores - correct_scores[gold_indices]).relu()
+    # Train against the highest-scoring mistake for each gold span and role.
+    hardest = torch.zeros_like(correct_scores).scatter_reduce(0, gold_indices, violations, reduce="amax")
+    return hardest.mean()
+
+
+def run_epoch(
+    model, batches, criterion, device, optimizer=None, threshold=None, *, boundary_loss_weight=0.0, boundary_margin=0.5,
+):
     training = optimizer is not None
     model.train(training)
     loss_sum = 0.0
@@ -35,6 +51,11 @@ def run_epoch(model, batches, criterion, device, optimizer=None, threshold=None)
                 optimizer.zero_grad(set_to_none=True)
             scores = model(inputs, spans=spans)
             loss = compute_span_loss(scores, gold_targets, criterion)
+            if training and boundary_loss_weight:
+                boundary_loss = compute_boundary_loss(
+                    scores, batch["boundary_gold"].to(device), batch["boundary_mistakes"].to(device), boundary_margin,
+                )
+                loss = loss + boundary_loss_weight * boundary_loss
             batch_loss = loss.item()
             if not math.isfinite(batch_loss):
                 stage = "training" if training else "evaluation"
