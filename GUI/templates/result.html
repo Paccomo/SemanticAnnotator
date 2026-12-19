@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Anotuotas tekstas{% endblock %}
+{% block content %}
+<section class="hero">
+  <div><h1>Anotuotas tekstas</h1><p>Modelio prognozės gali būti netikslios. Pasirinkite pažymėtą teksto dalį, kad peržiūrėtumėte jos anotacijas.</p></div>
+</section>
+<section class="card body">
+  <div class="roles"></div>
+  <article></article>
+  <p id="notice" role="status">{% if not result.Annotations %}Modelis nerado anotacijų.{% endif %}</p>
+  <div class="actions"><button id="download"><svg class="icon" style="transform:rotate(180deg)"><use href="#upload"/></svg>Atsisiųsti JSON</button>
+  <a class="primary" href="{% url 'index' %}">Anotuoti kitą tekstą <svg class="icon"><use href="#arrow"/></svg></a></div>
+</section>
+<dialog id="details" aria-label="Anotacijos"><button class="dismiss" aria-label="Uždaryti"><svg class="icon"><use href="#close"/></svg></button>
+<h2>Anotacijos</h2><div></div></dialog>
+{{ result|json_script:"data" }}
+{% endblock %}
