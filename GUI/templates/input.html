@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% load static %}
+{% block content %}
+<section class="hero">
+  <div><h1>Semantinis anotavimas</h1>
+  <p>Įveskite arba įkelkite tekstą lietuvių kalba ir atraskite jame semantinius vaidmenis.</p></div>
+  <img src="{% static 'book.svg' %}" alt="">
+</section>
+<form class="card" method="post" enctype="multipart/form-data" action="{% url 'annotate' %}" data-file="{{ file_mode|yesno:'yes,no' }}">
+  {% csrf_token %}
+  <div class="tabs">
+    <button type="button" aria-controls="editor" aria-pressed="true"><svg class="icon" viewBox="0 0 24 24"><path d="M4 7V4h16v3M12 4v16m-4 0h8"/></svg>Įvesti tekstą</button>
+    <button type="button" aria-controls="uploader" aria-pressed="false"><svg class="icon"><use href="#upload"/></svg>Įkelti failą</button>
+  </div>
+  <div class="body">
+    <div id="editor">
+      <textarea name="text" aria-label="Tekstas" placeholder="Čia įveskite arba įklijuokite tekstą…" required>{{ text }}</textarea>
+      <div class="tools">
+        <button type="button" id="sample"><svg class="icon" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></svg>Naudoti pavyzdį</button>
+        <button type="button" id="clear" hidden><svg class="icon"><use href="#close"/></svg>Išvalyti</button>
+        <span><span id="count">0</span> / 4 000 žodžių</span>
+      </div>
+    </div>
+    <label id="uploader" hidden>
+      <input type="file" name="file" accept=".txt" disabled required>
+      <svg class="icon"><use href="#upload"/></svg>
+      <strong>Vilkite failą čia arba pasirinkite iš įrenginio</strong>
+      <span>.txt · UTF-8 · Iki 4 000 žodžių ir 256 KiB</span>
+    </label>
+    <p role="alert" {% if not error %}hidden{% endif %}>{{ error }}</p>
+    <div class="actions">
+      <small><svg class="icon" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></svg>Tekstas apdorojamas vietoje</small>
+      <button class="primary" type="submit"><span>Anotuoti</span><svg class="icon"><use href="#arrow"/></svg></button>
+    </div>
+  </div>
+</form>
+<section class="legend"><h2>Semantiniai vaidmenys</h2><div class="roles"></div><p id="description" aria-live="polite"></p></section>
+{% endblock %}
