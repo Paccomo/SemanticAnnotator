@@ -16,12 +16,8 @@ function element(tag, text) {
   node.textContent = text;
   return node;
 }
-find("#help").onclick = () => find("dialog").showModal();
 for (const button of document.querySelectorAll(".dismiss")) {
   button.onclick = () => button.closest("dialog").close();
-}
-for (const [label, hint] of Object.values(roles)) {
-  find("dl").append(element("dt", label), element("dd", hint));
 }
 function roleButton(role, label, action) {
   const button = element("button", label);
@@ -52,12 +48,9 @@ function inputPage(form) {
   });
   mode(form.dataset.file === "yes");
   function update() {
-    const n = (text.value.match(/\S+/gu) || []).length;
-    find("#count").textContent = n.toLocaleString("lt");
     find("#sample").hidden = !!text.value;
     find("#clear").hidden = !text.value;
-    text.setCustomValidity(n > 4000 ? "Galima pateikti iki 4 000 žodžių." :
-      text.value && !n ? "Įveskite tekstą." : "");
+    text.setCustomValidity(text.value && !text.value.trim() ? "Įveskite tekstą." : "");
   }
   update();
   text.oninput = () => { alert.hidden = true; update(); };

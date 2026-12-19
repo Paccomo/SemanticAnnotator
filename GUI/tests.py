@@ -4,8 +4,6 @@ from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase
 
-from .services import read_text
-
 
 class DemoTests(SimpleTestCase):
     def test_input(self):
@@ -36,14 +34,22 @@ class DemoTests(SimpleTestCase):
     @patch("GUI.services._load")
     def test_invalid_inputs(self, load):
         for payload in [
-            {"text": "  "}, {"text": "a " * 4001},
+            {"text": "  "},
             {"file": SimpleUploadedFile("a.pdf", b"test")},
             {"file": SimpleUploadedFile("a.txt", b"\xff")},
-            {"file": SimpleUploadedFile("a.txt", b"a" * (settings.MAX_BYTES + 1))},
         ]:
             self.assertEqual(self.client.post("/anotacijos/", payload).status_code, 400)
         load.assert_not_called()
 
-    def test_limit(self):
-        text = "ą " * 4000
-        self.assertEqual(read_text(text, None, settings.MAX_BYTES, settings.MAX_WORDS), text)
+    @patch("GUI.services._load")
+    def test_long_inputs_reach_model_intact(self, load):
+        model = load.return_value
+        model.annotate.return_value = []
+        text = "Ąžuolas " * 500_000 + "pabaiga."
+        upload = SimpleUploadedFile("long.txt", text.encode())
+        for payload in [{"text": text}, {"file": upload}]:
+            with self.subTest(field=next(iter(payload))):
+                model.reset_mock()
+                response = self.client.post("/anotacijos/", payload)
+                self.assertEqual(response.status_code, 200)
+                model.annotate.assert_called_once_with(text)

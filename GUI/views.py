@@ -23,7 +23,7 @@ def annotate(request):
     try:
         if len(request.FILES.getlist("file")) > 1:
             raise ValueError("Pasirinkite tik vieną failą.")
-        source = services.read_text(text, upload, settings.MAX_BYTES, settings.MAX_WORDS)
+        source = services.read_text(text, upload)
     except ValueError as exc:
         error, status = str(exc), 400
     else:
@@ -33,5 +33,5 @@ def annotate(request):
             logger.exception("Annotation failed")
             error, status = "Anotuoti nepavyko. Patikrinkite modelio failą ir įrenginio nustatymus.", 503
         else:
-            return render(request, "result.html", {"result": result, "words": len(source.split())})
+            return render(request, "result.html", {"result": result})
     return render(request, "input.html", {"text": text, "error": error, "file_mode": upload is not None}, status=status)
