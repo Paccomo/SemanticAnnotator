@@ -48,18 +48,12 @@ function inputPage(form) {
   });
   mode(form.dataset.file === "yes");
   function update() {
-    find("#sample").hidden = !!text.value;
-    find("#clear").hidden = !text.value;
+    find(".tools").hidden = !text.value;
     text.setCustomValidity(text.value && !text.value.trim() ? "Įveskite tekstą." : "");
   }
   update();
   text.oninput = () => { alert.hidden = true; update(); };
   find("#clear").onclick = () => { text.value = ""; text.oninput(); text.focus(); };
-  find("#sample").onclick = () => {
-    text.value = "Šeštadienį Kaune vyko miesto šventė. Į ją susirinko keli tūkstančiai žmonių.";
-    text.oninput();
-    text.focus();
-  };
   file.onchange = () => {
     alert.hidden = true;
     find("#uploader strong").textContent = file.files[0]?.name || "Pasirinkite failą";
