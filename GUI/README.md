@@ -19,7 +19,7 @@ Kai pasiekiama CUDA, naudojama vaizdo plokštė. Jei norite naudoti procesorių,
 
 ## Peržiūra
 
-Galima pateikti iki 4 000 tarpais arba kitais baltaisiais simboliais atskirtų žodžių ir iki 256 KiB UTF-8 teksto. Norėdami išlaikyti originalias eilučių pabaigas įkelkite .txt failą. Teksto laukelyje naršyklė naudoja LF.
+Žodžių skaičius ir failo dydis neribojami. Ilgų tekstų apdorojimo trukmė ir atminties poreikis priklauso nuo teksto apimties. Norėdami išlaikyti originalias eilučių pabaigas įkelkite .txt failą. Teksto laukelyje naršyklė naudoja LF.
 
 Spustelėkite vaidmenį, kad paryškintumėte jo atkarpas. Spustelėjus paryškintą vietą pateikiamos visos tą vietą apimančios anotacijos. Intervalo pradžia įskaitoma, pabaiga neįskaitoma. Indeksai skaičiuojami nuo nulio pagal „Unicode“ kodo taškus. JSON faile pateikiamos visos modelio prognozės, įskaitant paslėptas filtru. Prognozes reikia patikrinti.
 

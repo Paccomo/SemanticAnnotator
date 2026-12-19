@@ -1,10 +1,8 @@
 {% extends "base.html" %}
-{% load static %}
 {% block content %}
 <section class="hero">
   <div><h1>Semantinis anotavimas</h1>
   <p>Įveskite arba įkelkite tekstą lietuvių kalba ir atraskite jame semantinius vaidmenis.</p></div>
-  <img src="{% static 'book.svg' %}" alt="">
 </section>
 <form class="card" method="post" enctype="multipart/form-data" action="{% url 'annotate' %}" data-file="{{ file_mode|yesno:'yes,no' }}">
   {% csrf_token %}
@@ -18,14 +16,13 @@
       <div class="tools">
         <button type="button" id="sample"><svg class="icon" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></svg>Naudoti pavyzdį</button>
         <button type="button" id="clear" hidden><svg class="icon"><use href="#close"/></svg>Išvalyti</button>
-        <span><span id="count">0</span> / 4 000 žodžių</span>
       </div>
     </div>
     <label id="uploader" hidden>
       <input type="file" name="file" accept=".txt" disabled required>
       <svg class="icon"><use href="#upload"/></svg>
       <strong>Vilkite failą čia arba pasirinkite iš įrenginio</strong>
-      <span>.txt · UTF-8 · Iki 4 000 žodžių ir 256 KiB</span>
+      <span>.txt · UTF-8</span>
     </label>
     <p role="alert" {% if not error %}hidden{% endif %}>{{ error }}</p>
     <div class="actions">

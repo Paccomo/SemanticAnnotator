@@ -13,11 +13,8 @@ button:focus-visible,a:focus-visible { outline:3px solid #939fff; outline-offset
 [hidden] { display:none!important }
 .icon { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
 .brand { font-size:23px; letter-spacing:-.8px; font-weight:700 }
-.brand svg { width:36px }
-#help { font-size:15px; font-weight:500; color:#465270 }
-#help:hover { color:var(--blue) }
+.brand svg { width:36px; flex-shrink:0 }
 .hero { margin:46px 0 32px; min-height:130px }
-.hero img { width:244px; margin-right:20px }
 h1,h2,h3,p { margin:0 }
 h1 { font:normal clamp(36px,4.4vw,54px)/1.13 Georgia,serif; letter-spacing:-1.9px }
 .hero p { margin-top:14px; color:var(--muted); font-size:18px; max-width:540px }
@@ -54,17 +51,15 @@ small { font-size:14px; color:var(--muted) }
 dialog { width:min(540px,94%); color:inherit; padding:30px }
 dialog::backdrop { background:#151b4055 }
 .dismiss { float:right; padding:5px }
-dialog p,dd { color:var(--muted); margin:8px 0 16px }
-dt { font-weight:600 }
+dialog p { color:var(--muted); margin:8px 0 16px }
 article,#details p { white-space:pre-wrap; overflow-wrap:anywhere }
 article { margin:22px 0; border-block:1px solid var(--border); padding:22px 0; font-size:18px; line-height:2; max-height:52vh; overflow:auto }
 article mark { color:inherit; cursor:pointer; padding:2px 0; border-radius:3px; box-decoration-break:clone }
 article mark:hover { outline:1px solid currentColor }
 main { padding-bottom:40px }
 @media(max-width:700px) {
-  nav { height:64px }
+  nav { min-height:64px; height:auto; padding:8px 0 }
   .hero { margin:32px 0 24px; min-height:0 }
-  .hero img { display:none }
   .hero p { font-size:16px }
   .body { padding:16px }
   .tabs { gap:16px; padding:0 16px }
@@ -73,8 +68,7 @@ main { padding-bottom:40px }
   .tools .icon { display:none }
   .actions { flex-direction:column-reverse; gap:14px; margin-top:16px }
   .primary { width:100% }
-  .brand { font-size:19px; gap:5px }
-  #help { font-size:13px; gap:5px }
+  .brand { font-size:18px; line-height:1.2; gap:8px }
   textarea { padding:14px; min-height:185px }
   .roles { gap:6px }
   .roles button { font-size:13px; padding:5px 10px }

@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}Semantinis anotavimas{% endblock %} · Semantika</title>
+  <title>{% block title %}Semantinis anotavimas{% endblock %} · SEMANTINIO ANOTAVIMO MODELIO DEMONSTRACIJA</title>
   <link rel="stylesheet" href="{% static 'style.css' %}">
   <script defer src="{% static 'demo.js' %}"></script>
 </head>
@@ -20,17 +20,8 @@
       <path d="M3 5Q11 4 16.5 9V32Q11 27 3 28Z" fill="#4354d9"/>
       <path d="M33 5Q25 4 19.5 9V32Q25 27 33 28Z" fill="#8791fb"/>
       <path d="m7 12 5 1.5M7 17l5 1.5M24 13.5l5-1.5" stroke="white" stroke-width="2" stroke-linecap="round"/>
-    </svg>Semantika
+    </svg>SEMANTINIO ANOTAVIMO MODELIO DEMONSTRACIJA
   </a>
-  <button id="help"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 1 1 4 3q-1 .4-1 2m0 3v.1"/></svg>Kaip tai veikia?</button>
 </nav></header>
 <main>{% block content %}{% endblock %}</main>
-<dialog aria-labelledby="guide">
-  <button class="dismiss" aria-label="Uždaryti"><svg class="icon"><use href="#close"/></svg></button>
-  <h2 id="guide">Kaip tai veikia?</h2>
-  <p>Įveskite lietuvišką tekstą arba įkelkite UTF-8 koduotės .txt failą. Paspauskite „Anotuoti“. Galite pateikti iki 4 000 žodžių (256 KiB).</p>
-  <p>Modelis tekste pažymi semantinius vaidmenis. Pavyzdžiui, sakinyje „Jonas taisė dviratį“ Jonas yra agentas, taisymas – įvykis, o dviratis – paveikiamasis.</p>
-  <p>Rezultatuose pasirinkite vaidmenį, kad matytumėte jo atkarpas. Paspauskite pažymėtą teksto dalį, kad peržiūrėtumėte visas joje persidengiančias anotacijas.</p>
-  <h3>Semantiniai vaidmenys</h3><dl></dl>
-</dialog>
 </body></html>
