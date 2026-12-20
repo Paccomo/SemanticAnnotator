@@ -1,5 +1,6 @@
 from functools import lru_cache
 from threading import Lock
+from time import perf_counter
 
 
 _lock = Lock()
@@ -14,8 +15,11 @@ def _load(checkpoint, device):
 
 def annotate(text, checkpoint, device):
     with _lock:
-        annotations = _load(checkpoint, device).annotate(text)
-    return {"Text": text, "Annotations": annotations}
+        annotator = _load(checkpoint, device)
+        started = perf_counter()
+        annotations = annotator.annotate(text)
+        elapsed_seconds = perf_counter() - started
+    return {"Text": text, "Annotations": annotations}, elapsed_seconds
 
 
 def read_text(text, upload):
