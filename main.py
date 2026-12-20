@@ -24,28 +24,28 @@ from training import run_epoch, save_checkpoint, span_metrics
 logger = logging.getLogger(__name__)
 
 # Hyperparameters and run defaults
-TOKENIZER_VOCAB_SIZE = 512
+TOKENIZER_VOCAB_SIZE = 1024
 TOKENIZER_MIN_OCCURRENCE = 4
 CONTEXT_SIZE = 384
 OVERLAP_TOKENS = 32
 REQUIRE_TOKENIZER_PIECE_BOUNDARIES = True
 
-N_EMBED = 384
-N_HEAD = 6
-N_LAYER = 2
+N_EMBED = 256
+N_HEAD = 4
+N_LAYER = 4
 DROPOUT = 0.1
 
 BATCH_SIZE = 2
 EPOCHS = 56
-LEARNING_RATE = 3e-4
+LEARNING_RATE = 2e-4
 OPTIMIZER = torch.optim.Adam
-MAX_POS_WEIGHT = 10000  # Set a number >= 1 to cap the training-derived weights.
+MAX_POS_WEIGHT = 1000  # Set a number >= 1 to cap the training-derived weights.
 BOUNDARY_LOSS_WEIGHT = 0.65
 BOUNDARY_MARGIN = 0.5  # Required gap between gold and incorrect logits for the same role.
 SEED = 42
 TRAIN_RATIO = 0.9
 DEFAULT_DEVICE = "cuda"
-SCORE_THRESHOLD = 0.95
+SCORE_THRESHOLD = 0.93
 PREDICTION_DOCUMENT_STEM = "1"
 
 PERIOD_ABBREVIATIONS = frozenset({

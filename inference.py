@@ -7,7 +7,7 @@ import torch
 from semantic_annotation_model import ID_TO_ROLE
 
 
-SAME_ROLE_OVERLAP_THRESHOLD = 0.8
+SAME_ROLE_OVERLAP_THRESHOLD = 0.5
 
 
 def select_token_spans(scores, spans, block_starts, threshold, *, document_ids=None, include_scores=False):
