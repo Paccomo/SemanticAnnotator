@@ -13,9 +13,8 @@
   <div class="body">
     <div id="editor">
       <textarea name="text" aria-label="Tekstas" placeholder="Čia įveskite arba įklijuokite tekstą…" required>{{ text }}</textarea>
-      <div class="tools">
-        <button type="button" id="sample"><svg class="icon" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></svg>Naudoti pavyzdį</button>
-        <button type="button" id="clear" hidden><svg class="icon"><use href="#close"/></svg>Išvalyti</button>
+      <div class="tools" hidden>
+        <button type="button" id="clear"><svg class="icon"><use href="#close"/></svg>Išvalyti</button>
       </div>
     </div>
     <label id="uploader" hidden>

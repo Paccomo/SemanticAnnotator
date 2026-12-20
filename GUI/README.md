@@ -1,10 +1,12 @@
 # Semantinio anotavimo demonstracinė posistemė
 
-Vietinė „Django“ demonstracija naudoja projekto „PyTorch“ modelį. Paleiskite iš projekto šakninio katalogo naudodami „PowerShell“ ir esamą projekto aplinką su „torch“ ir „regex“.
+Nukopijuokite visą aplanką `GUI` kartu su `GUI/model/best.pt`. Išlaikykite aplanko pavadinimą `GUI`. Modelio failas neįtrauktas į „Git“, todėl vien iš saugyklos atsisiųsto kodo anotavimui nepakanka. Mokymo programų ir duomenų nereikia.
+
+Kai „Python“ aplinka aktyvi, atverkite „PowerShell“ pačiame `GUI` aplanke ir vykdykite:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r GUI\requirements.txt
-.\.venv\Scripts\python.exe GUI\manage.py runserver 127.0.0.1:8011
+python -m pip install -r requirements.txt
+python manage.py runserver 127.0.0.1:8011
 ```
 
 Atverkite http://127.0.0.1:8011/ naršyklėje su įjungtu „JavaScript“. „PyCharm“ paleidimo konfigūracijoje pasirinkite GUI/manage.py ir parametrus `runserver 127.0.0.1:8011`. Šis serveris skirtas vietinei demonstracijai.
@@ -12,7 +14,7 @@ Atverkite http://127.0.0.1:8011/ naršyklėje su įjungtu „JavaScript“. „P
 ## Modelio keitimas
 
 1. Sustabdykite serverį.
-2. Rankiniu būdu pakeiskite `GUI/model/best.pt` patikimu projekto kontroliniu tašku tuo pačiu vardu. Failas vietinis ir neįtraukiamas į „Git“.
+2. Pakeiskite `model/best.pt` patikimu, suderinamu modelio failu tuo pačiu vardu. Jei keičiasi modelio architektūra, žetonavimo ar prognozių apdorojimo algoritmai, patikrinkite ir atitinkamai atnaujinkite `network.py`, `preprocessing.py` ir `decoding.py`.
 3. Iš naujo paleiskite serverį. Per pirmą anotavimo užklausą įkeliami svoriai, žetonų žodynas ir modelio nustatymai. Nauji mokymo rezultatai automatiškai neįkeliami.
 
 Kai pasiekiama CUDA, naudojama vaizdo plokštė. Jei norite naudoti procesorių, prieš paleisdami nustatykite `$env:ANNOTATOR_DEVICE = "cpu"`.
@@ -26,7 +28,7 @@ Spustelėkite vaidmenį, kad paryškintumėte jo atkarpas. Spustelėjus paryški
 ## Patikra
 
 ```powershell
-.\.venv\Scripts\python.exe GUI\manage.py test GUI
+python manage.py test GUI
 ```
 
-Sąsajos testuose modelis pakeičiamas imitacija. Tikrinta su „Python“ 3.14.7, „Django“ 5.2.20, „torch“ 2.15.0+cu134 ir „regex“ 2026.7.19.
+Sąsajos testuose modelis pakeičiamas imitacija. Anotavimo eigai patikrinti sukuriamas mažas bandomasis modelis. Tikrinta su „Python“ 3.14.7, „Django“ 5.2.20, „torch“ 2.15.0+cu134 ir „regex“ 2026.7.19.

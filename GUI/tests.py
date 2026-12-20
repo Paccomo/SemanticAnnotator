@@ -1,8 +1,45 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase
+
+
+class InferenceTests(SimpleTestCase):
+    def test_local_checkpoint_and_unicode_windows(self):
+        import torch
+
+        from .annotator import Annotator
+        from .network import ID_TO_ROLE, SemanticAnnotationModel
+
+        config = dict(vocab_size=257, n_embed=8, n_head=2, n_layer=1, block_size=12, dropout=0, pad_id=256)
+        model = SemanticAnnotationModel(**config)
+        # All roles pass the threshold for each candidate, regardless of random weights.
+        with torch.no_grad():
+            model.span_head.weight.zero_()
+            model.span_head.bias.fill_(1)
+        metadata = {
+            "roles": ID_TO_ROLE, "model_config": config,
+            "tokenizer": {"vocab": {i: bytes([i]) for i in range(256)}, "merges": {}},
+            "batch_size": 2, "overlap_tokens": 4, "decoder_threshold": 0.5,
+        }
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "test.pt"
+            torch.save({"model": model.state_dict(), "metadata": metadata,
+                        "same_role_overlap_threshold": None}, path)
+            annotator = Annotator(path, "cpu")
+        text = "Ąžuolas.\r\n" * 3 + "a\u0301"
+        spans = annotator.annotate(text)
+        triples = [(s["Start"], s["End"], s["Element"]) for s in spans]
+        self.assertEqual(triples, sorted(set(triples)))
+        self.assertEqual(len(ID_TO_ROLE), 10)
+        for role in ID_TO_ROLE:
+            self.assertEqual([a for a, b, r in triples if r == role and text[a:b] == "Ąžuolas"], [0, 10, 20])
+            self.assertIn((30, 32, role), triples)
+        annotator.threshold = 1.0
+        self.assertEqual(annotator.annotate(text), [])
 
 
 class DemoTests(SimpleTestCase):

@@ -4,10 +4,9 @@ from functools import partial
 import torch
 from torch.utils.data import DataLoader
 
-from inference import SAME_ROLE_OVERLAP_THRESHOLD, predict_annotations
-from main import REQUIRE_TOKENIZER_PIECE_BOUNDARIES, build_blocks, collate_blocks, token_offsets_by_character
-from semantic_annotation_model import ID_TO_ROLE, SemanticAnnotationModel
-from tokenizer import Tokenizer
+from .decoding import SAME_ROLE_OVERLAP_THRESHOLD, predict_annotations
+from .network import ID_TO_ROLE, SemanticAnnotationModel
+from .preprocessing import Tokenizer, build_blocks, collate_blocks, token_offsets_by_character
 
 
 class Annotator:
@@ -16,9 +15,8 @@ class Annotator:
         meta = state["metadata"]
         if tuple(meta["roles"]) != ID_TO_ROLE:
             raise ValueError("Incompatible checkpoint roles")
-        self.tokenizer = Tokenizer()
-        self.tokenizer.vocab = meta["tokenizer"]["vocab"]
-        self.tokenizer.merges = meta["tokenizer"]["merges"]
+        tokenizer = meta["tokenizer"]
+        self.tokenizer = Tokenizer(tokenizer["vocab"], tokenizer["merges"])
         config = meta["model_config"]
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -29,7 +27,7 @@ class Annotator:
         self.batch_size = meta["batch_size"]
         self.overlap = meta["overlap_tokens"]
         self.threshold = meta["decoder_threshold"]
-        self.pieces = state.get("require_piece_boundaries", REQUIRE_TOKENIZER_PIECE_BOUNDARIES)
+        self.pieces = state.get("require_piece_boundaries", True)
         self.filter_threshold = state.get("same_role_overlap_threshold", SAME_ROLE_OVERLAP_THRESHOLD)
 
     def annotate(self, text):
@@ -38,7 +36,7 @@ class Annotator:
             raise ValueError("Invalid token ID")
         offsets = token_offsets_by_character(self.tokenizer, text, ids)
         blocks = build_blocks(
-            self.tokenizer, text, {"input_ids": ids, "targets": []},
+            self.tokenizer, text, ids, offsets,
             self.model.block_size, self.overlap, require_piece_boundaries=self.pieces,
         )
         batches = DataLoader(
