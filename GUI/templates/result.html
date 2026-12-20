@@ -2,7 +2,10 @@
 {% block title %}Anotuotas tekstas{% endblock %}
 {% block content %}
 <section class="hero">
-  <div><h1>Anotuotas tekstas</h1></div>
+  <div>
+    <h1>Anotuotas tekstas</h1>
+    <p>Anotavimo trukmė: {{ elapsed_seconds|floatformat:3 }} s</p>
+  </div>
 </section>
 <section class="card body">
   <div class="roles"></div>

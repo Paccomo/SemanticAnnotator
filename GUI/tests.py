@@ -59,12 +59,15 @@ class DemoTests(SimpleTestCase):
         load.assert_called_once_with(settings.BASE / "model/best.pt", settings.DEVICE)
         load.return_value.annotate.assert_called_once_with(text)
         self.assertEqual(response.context["result"], {"Text": text, "Annotations": spans})
+        self.assertContains(response, "Anotavimo trukmė")
         self.assertNotContains(response, "Ąžuolas a\u0301 </script>")
 
     @patch("GUI.services._load")
     def test_empty_predictions(self, load):
         load.return_value.annotate.return_value = []
-        response = self.client.post("/anotacijos/", {"text": "  žodis  "})
+        with patch("GUI.services.perf_counter", side_effect=[10.0, 11.125]):
+            response = self.client.post("/anotacijos/", {"text": "  žodis  "})
+        self.assertContains(response, "Anotavimo trukmė: 1,125 s")
         load.return_value.annotate.assert_called_once_with("  žodis  ")
         self.assertContains(response, "Modelis nerado anotacijų")
 
